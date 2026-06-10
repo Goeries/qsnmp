@@ -15,6 +15,14 @@ providing both an SNMP **Manager** (v1, v2c, v3/USM) and an SNMP **Agent**
 (BER codec) and [QtCoroutine](https://github.com/Goeries/qtcoroutine)
 (C++23 coroutines for Qt), with `QUdpSocket` as the transport.
 
+"RFC-compliant" is a checkable claim here, not a slogan:
+[`docs/compliance.md`](docs/compliance.md) tracks every normative
+requirement row-by-row with test cross-references — including the
+ratified interpretations and the two documented, deliberate deviations
+(DEV-1, DEV-2). Conformance evidence includes byte-identical re-encoding
+of every message shape by an independent stack (pysnmp/pyasn1) and a
+live interop matrix against pysnmp in both directions.
+
 ```cpp
 #include <qsnmp/qsnmp.hpp>
 
@@ -217,9 +225,10 @@ from a second, ephemeral socket, so inform acks never mix with requests.
 - Ill-formed datagrams (bad BER, GetBulk-in-v1, Counter64 values in v1,
   SMI-violating OIDs) are dropped without response and counted in
   `agent.stats().silentDrops`.
-- The ruled interpretations and the one documented deviation live in
-  `docs/compliance.md` (RAT-1..3, DEV-1); design rationale in
-  `docs/design-agent.md`.
+- The ruled interpretations and documented deviations live in
+  `docs/compliance.md` (RAT-1..4; DEV-1 v1-tooBig empty bindings, DEV-2
+  liberal BER receive policy; plus the codec decode/validate policy in
+  §0c); design rationale in `docs/design-agent.md`.
 
 ## Examples
 
