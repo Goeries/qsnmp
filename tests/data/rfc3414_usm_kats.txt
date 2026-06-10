@@ -1,0 +1,68 @@
+# RFC 3414 (USM) key-localization known-answer vectors — captured for task #6.
+#
+# Provenance: every CANONICAL value below was read directly out of
+# https://www.rfc-editor.org/rfc/rfc3414.txt (Appendix A.3 / A.5) on
+# 2026-06-10 AND independently reproduced by two implementations:
+#   1. password_to_key per the A.2 algorithm written from the spec against
+#      Python hashlib,
+#   2. pysnmp 7.1.x (pysnmp.proto.secmod.rfc3414.localkey
+#      hash_passphrase/localize_key).
+# Values marked DERIVED use the same A.2/RFC 7860 algorithm for the SHA-2
+# family; no RFC publishes canonical vectors for those, so they are
+# cross-implementation-agreed (hashlib-from-spec == pysnmp), suitable as
+# regression KATs with that caveat.
+#
+# Algorithm (RFC 3414 A.2): Ku = Hash(password repeated/truncated to exactly
+# 1,048,576 octets); Kul = Hash(Ku || snmpEngineID || Ku).
+#
+# Format: key = hex (no separators). engine_id applies to all entries.
+
+engine_id = 000000000000000000000002
+
+# --- A.3.1 (CANONICAL) password "maplesyrup", MD5 ---
+md5.maplesyrup.ku  = 9faf3283884e92834ebc9847d8edd963
+md5.maplesyrup.kul = 526f5eed9fcce26f8964c2930787d82b
+
+# --- A.3.2 (CANONICAL) password "maplesyrup", SHA-1 ---
+sha1.maplesyrup.ku  = 9fb5cc0381497b3793528939ff788d5d79145211
+sha1.maplesyrup.kul = 6695febc9288e36282235fc7151f128497b38f3f
+
+# --- A.5.1 (CANONICAL) keyChange to password "newsyrup", MD5 ---
+md5.newsyrup.ku  = 01add273107c4e596b4b00f82b1d42a7
+md5.newsyrup.kul = 87021d7bd9d101ba05ea6e3bf9d9bd4a
+# keyChange value with the (deliberately weak) all-zero 16-octet random:
+md5.keychange.random = 00000000000000000000000000000000
+md5.keychange.value  = 000000000000000000000000000000008805615141676cc9196174e742a32551
+
+# --- A.5.2 (CANONICAL) keyChange to password "newsyrup", SHA-1 ---
+sha1.newsyrup.ku  = 3a51a6d736aa347b83dc4a87e3e55ee4d698ac71
+sha1.newsyrup.kul = 78e2dcce79d59403b58c1bbaa5bff46391f1cd25
+# keyChange value with the all-zero 20-octet random:
+sha1.keychange.random = 0000000000000000000000000000000000000000
+sha1.keychange.value  = 00000000000000000000000000000000000000009c1017f4fd483d2de8d5fadbf84392cb06457051
+
+# --- SHA-2 family (DERIVED, RFC 7860 method; hashlib-from-spec == pysnmp) ---
+sha224.maplesyrup.ku  = 282a5867ee9aac639ad59df9572c7d3ac0fbc13a905b6df07dbbf00b
+sha224.maplesyrup.kul = 0bd8827c6e29f8065e08e09237f177e410f69b90e1782be682075674
+sha256.maplesyrup.ku  = ab51014d1e077f6017df2b12bee5f5aa72993177e9bb569c4dff5a4ca0b4afac
+sha256.maplesyrup.kul = 8982e0e549e866db361a6b625d84cccc11162d453ee8ce3a6445c2d6776f0f8b
+sha384.maplesyrup.ku  = e06eccdf2c68a06ed034723c9c26e0db3b669e1e2efed49150b55377a2e98f383c86fb836857444654b287c93f51ff64
+sha384.maplesyrup.kul = 3b298f16164a11184279d5432bf169e2d2a48307de02b3d3f7e2b4f36eb6f0455a53689a3937eea07319a633d2ccba78
+sha512.maplesyrup.ku  = 7e4396de5aadc77be853819b98c9406265b3a9c37cc3176569847a4e4f6fba63dd3a73d04924d31a63f95a601f9385af6be4ed1b37f87d040f7c6ed6f8d38a91
+sha512.maplesyrup.kul = 22a5a36cedfcc085807a128d7bc6c2382167ad6c0dbc5fdff856740f3d84c099ad1ea87a8db096714d9788bd544047c9021e4229ce27e4c0a69250adfcffbb0b
+sha224.newsyrup.kul   = 3d499c36cf1c62e54ee0e45ca4e1cfcf3d0b579419bd3837315aaeda
+sha256.newsyrup.kul   = b5a41346a9e3888082801fa6c52b8ccc7504362e679a648e695a2b4981e94628
+sha384.newsyrup.kul   = 7f5888c824fd7fa08af3c22f7ba33afeefc8f9e5610c553a1da8f302d6cd8d26d0685577623563d0ffcd1f3b9815bae2
+sha512.newsyrup.kul   = 0a0e715314daed33d67972bf1c3b7cf37f112277dc92e66090e389057c365fadc6250d6e80eb97c930139fce7a9f68cf26bd6ed46148c8b97ab6f29fe8bc6c52
+
+# --- A.4 msgSecurityParameters sample: DO NOT USE AS A BYTE-EXACT KAT ---
+# RFC 3414 A.4 prints this example:
+#   04 39 / 30 37 / 04 0c 80000002 01 09840301 / 02 01 01 / 02 02 0101 /
+#   04 04 62657274 / 04 0c <12-octet HMAC> / 04 08 <8-octet salt>
+# Measured inconsistencies (2026-06-10): the engineID OCTET STRING declares
+# length 0x0c (12) but lists 9 content octets (80000002|01|09840301, the
+# RFC 3411 IPv4-format engineID for 9.132.3.1); with 12-octet content the
+# SEQUENCE would need length 0x33, with 9-octet content 0x30 — the printed
+# 0x37 matches neither. Treat A.4 as a FIELD-LAYOUT reference only. Byte-exact
+# v3/USM message KATs for our tests must be cross-generated with pysnmp at
+# implementation time (same procedure as the v1/v2c vectors).

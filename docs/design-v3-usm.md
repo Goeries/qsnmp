@@ -1,0 +1,117 @@
+# qsnmp SNMPv3 + USM — design prep (task #6, pre-implementation)
+
+Status: DESIGN ONLY — authorized by team-lead while #6 is blocked on #4/#5.
+Owner: codec. References: RFC 3412 (message processing), RFC 3414 (USM),
+RFC 3826 (AES-128 priv), RFC 7860 (HMAC-SHA-2 auth).
+
+## Wire structs (extend `qsnmp::wire`, same aggregate technique as v1/v2c)
+
+```cpp
+namespace qsnmp::wire {
+
+// RFC 3412 §6 SNMPv3Message / HeaderData. msg_flags is OCTET STRING(1):
+// bit0 authFlag, bit1 privFlag, bit2 reportableFlag.
+struct header_data {
+    std::int32_t msg_id{};             // 0..2147483647, correlation at the v3 layer
+    std::int32_t msg_max_size{};       // 484..2147483647
+    asn1::bytes msg_flags;             // exactly 1 octet (validate())
+    std::int32_t msg_security_model{}; // 3 = USM
+};
+
+// RFC 3412 §6.8 ScopedPDU — reuses the existing v1/v2c `pdus` CHOICE.
+struct scoped_pdu {
+    asn1::bytes context_engine_id;
+    asn1::bytes context_name;
+    pdus data;
+};
+
+// ScopedPduData ::= CHOICE { plaintext ScopedPDU, encryptedPDU OCTET STRING }
+// SEQUENCE (tag 16) vs OCTET STRING (tag 4): distinct tags, so the asn1
+// library's compile-time CHOICE check is satisfied.
+using scoped_pdu_data = std::variant<scoped_pdu, asn1::bytes>;
+
+struct v3_message {
+    std::int32_t msg_version{};        // 3
+    header_data msg_global_data;
+    asn1::bytes msg_security_parameters; // opaque OCTET STRING; USM content below
+    scoped_pdu_data msg_data;
+};
+
+// RFC 3414 §2.4 UsmSecurityParameters — a complete BER document nested
+// INSIDE msg_security_parameters (encode/decode as its own unit; this is
+// why wire::decode/encode stay generic over the top-level type).
+struct usm_security_parameters {
+    asn1::bytes msg_authoritative_engine_id;       // 5..32 octets
+    std::int32_t msg_authoritative_engine_boots{}; // 0..2147483647
+    std::int32_t msg_authoritative_engine_time{};  // 0..2147483647
+    asn1::bytes msg_user_name;                     // 0..32 octets
+    asn1::bytes msg_authentication_parameters;     // truncated MAC, zeroed during MAC computation
+    asn1::bytes msg_privacy_parameters;            // salt (8 octets DES/AES)
+};
+
+} // namespace qsnmp::wire
+```
+
+Public layer additions: `Version::V3 = 3`; a `V3Message`-or-extended-`Message`
+decision deferred to implementation review (leaning: separate `qsnmp::V3Message`
+with `scopedPdu()` accessors, since community-based `Message` and v3 share no
+header fields; `peekRequestId` gains a v3 branch only if the transport needs
+pre-auth correlation — msgID lives at a fixed shallow position, same technique).
+
+## Crypto plan
+
+### Authentication (Qt only, no new deps)
+- Key derivation: RFC 3414 A.2 password_to_key (1 MiB repeated-password
+  digest) + localization Kul = H(Ku || engineID || Ku). `QCryptographicHash`
+  (Md5, Sha1, Sha224/256/384/512) — incremental `addData` in chunks, never
+  materialize the 1 MiB stream.
+- MAC: HMAC via `QMessageAuthenticationCode`, truncated per algorithm:
+  HMAC-MD5-96 / HMAC-SHA-96 (12 octets, RFC 3414 §6/§7); RFC 7860
+  HMAC-128-SHA-224 (16), HMAC-192-SHA-256 (24), HMAC-256-SHA-384 (32),
+  HMAC-384-SHA-512 (48). MAC is computed over the whole encoded message with
+  msgAuthenticationParameters zero-filled; we encode with a zeroed
+  placeholder of the right truncated length, MAC, then re-encode with the
+  real MAC (lengths identical by construction — no offset surgery).
+- Verification is constant-time compare on the truncated MAC; timeliness
+  window ±150 s, boots/time rules per RFC 3414 §3.2; usmStats counters +
+  Report-PDU generation (Report decode already works — tag 8 shipped in v1/v2c).
+- Discovery (empty engineID probe → REPORT with usmStatsUnknownEngineIDs)
+  is a protocol exchange: codec provides the message primitives; the
+  session/agent layers drive the exchange.
+
+### Privacy (OpenSSL EVP behind a CMake option)
+- `QSNMP_WITH_PRIVACY` (default: auto-detect OpenSSL, OFF if absent);
+  without it qsnmp supports noAuthNoPriv + authNoPriv only.
+- CBC-DES (RFC 3414 §8): DES key = Kul[0..7], pre-IV = Kul[8..15],
+  IV = pre-IV XOR salt. NOTE: in OpenSSL 3.x single-DES ("DES-CBC") lives in
+  the *legacy* provider — we must `OSSL_PROVIDER_load(NULL, "legacy")` or
+  document DES as unavailable on hardened systems. DES stays
+  decode/interop-only-by-default; we never pick it for new credentials.
+- CFB128-AES-128 (RFC 3826): key = Kul[0..15],
+  IV = engineBoots(4,BE) || engineTime(4,BE) || salt(8). Default provider, no
+  legacy issues. AES-192/256 (Blumenthal vs Reeder key-extension ambiguity)
+  explicitly OUT of scope for v1 — documented, not implemented.
+- Salt: 64-bit counter seeded once, incremented per message (never reused
+  under one key), per RFC 3414 §8.1.1.1 / RFC 3826 §3.1.2.1.
+
+## Test plan
+- Key-localization KATs: tests/data/rfc3414_usm_kats.txt — RFC A.3/A.5
+  canonical values (verified against rfc-editor.org text AND reproduced by
+  hashlib-from-spec AND pysnmp 7.1) plus cross-derived SHA-2 family vectors.
+- RFC 3414 A.4 msgSecurityParameters sample has internally inconsistent
+  lengths (see note in the KAT file) — field-layout reference only. Byte-exact
+  v3 message KATs will be cross-generated with pysnmp, both directions, same
+  evidence standard as v1/v2c.
+- Auth failure matrix: wrong key, truncated/over-long MAC, bit-flipped
+  message, stale time, boots regression, flag/security-level mismatches
+  (§3.2 step ordering), malformed USM parameters inside valid outer message.
+- Priv round-trips + cross-decrypt with pysnmp; DES only when the legacy
+  provider loads.
+
+## Open questions for implementation review (not blockers now)
+1. Separate `V3Message` vs `Message` extension (current lean: separate).
+2. Where the USM user database/timeliness cache lives — codec exposes pure
+   functions (derive/localize/mac/encrypt); state belongs to session (manager,
+   #4) and engine (agent, #5). Needs a joint API sketch with both owners.
+3. peekMsgId for v3 transport correlation — confirm with manager whether the
+   existing transport correlator needs it pre-auth.

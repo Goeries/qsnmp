@@ -261,6 +261,68 @@ private slots:
         QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
     }
 
+    void getBulkRejectedOnV1Session() {
+        // CX-1 decision: explicit typed rejection, no silent downgrade.
+        FakeAgent agent([](const Message &) { return std::nullopt; });
+        QSnmpSession session(configFor(agent, Version::V1));
+        const auto r = waitFor(session.getBulk({sysDescr0}, 0, 10));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+        QVERIFY(r.error().text().contains(QStringLiteral("GetBulk")));
+        QCOMPARE(agent.received(), 0); // rejected before any send
+    }
+
+    void malformedResponseIsCleanDecodeError() {
+        // RB-12: a response whose request-id correlates (the shallow peek
+        // succeeds) but whose body is not valid BER must surface as a
+        // typed Decode error on the right request — not hang, not crash.
+        QUdpSocket raw;
+        QVERIFY(raw.bind(QHostAddress::LocalHost, 0));
+        QObject::connect(&raw, &QUdpSocket::readyRead, &raw, [&raw] {
+            while (raw.hasPendingDatagrams()) {
+                const QNetworkDatagram d = raw.receiveDatagram();
+                const auto id = peekRequestId(d.data());
+                if (!id)
+                    continue;
+                // SEQUENCE { INTEGER 1, OCTET STRING "public",
+                //   [2] { INTEGER id, INTEGER 0, INTEGER 0,
+                //         SEQUENCE { 0xFF 0x00 } } }   <- invalid TLV tag
+                QByteArray reply;
+                reply.append("\x02\x01\x01", 3);   // version v2c
+                reply.append("\x04\x06public", 8); // community
+                QByteArray pdu;
+                pdu.append("\x02\x04", 2); // INTEGER, 4 octets
+                QByteArray idBytes(4, Qt::Uninitialized);
+                qToBigEndian(*id, idBytes.data());
+                pdu.append(idBytes);
+                pdu.append("\x02\x01\x00\x02\x01\x00", 6); // status, index
+                pdu.append("\x30\x02\xff\x00", 4);         // garbage varbinds
+                reply.append('\xa2');                      // [2] Response
+                reply.append(char(pdu.size()));
+                reply.append(pdu);
+                QByteArray msg;
+                msg.append('\x30'); // SEQUENCE
+                msg.append(char(reply.size()));
+                msg.append(reply);
+                Q_ASSERT(peekRequestId(msg) == *id); // correlates...
+                raw.writeDatagram(msg, d.senderAddress(), d.senderPort());
+            }
+        });
+
+        QSnmpSessionConfig cfg;
+        cfg.target = {QHostAddress(QHostAddress::LocalHost), raw.localPort()};
+        cfg.bindAddress = QHostAddress::LocalHost;
+        cfg.retry = {200ms, 0};
+        QSnmpSession session(cfg);
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Decode); // ...but does not decode
+        QVERIFY(r.error().decodeError().has_value());
+        QCOMPARE(session.transport().stats().matched, quint64(1)); // delivered to the right request
+        QCOMPARE(session.transport().pendingCount(), 0);
+    }
+
     void nonResponsePduIsMismatch() {
         FakeAgent agent([](const Message & m) -> std::optional<Message> {
             Message reply = respond(m, {});

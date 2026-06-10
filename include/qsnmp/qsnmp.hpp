@@ -3,6 +3,7 @@
 // Umbrella header. Include this to get the whole public API.
 #pragma once
 
+#include <qsnmp/agent.hpp>     // IWYU pragma: export
 #include <qsnmp/error.hpp>     // IWYU pragma: export
 #include <qsnmp/message.hpp>   // IWYU pragma: export
 #include <qsnmp/oid.hpp>       // IWYU pragma: export

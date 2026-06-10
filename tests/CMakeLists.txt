@@ -15,3 +15,6 @@ qsnmp_add_test(test_wire)
 qsnmp_add_test(test_message)
 qsnmp_add_test(test_transport)
 qsnmp_add_test(test_session)
+
+# pysnmp/pyasn1 interop suite (label "interop") — owned by qa, task #7.
+add_subdirectory(interop)

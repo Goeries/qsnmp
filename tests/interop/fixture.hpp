@@ -7,6 +7,7 @@
 #pragma once
 
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QFileInfo>
 #include <QProcess>
 #include <QString>
@@ -38,8 +39,7 @@ class BerValidator {
 public:
     bool start() {
         m_proc.setProcessChannelMode(QProcess::SeparateChannels);
-        m_proc.start(pythonExecutable(),
-                     {QStringLiteral("-u"), scriptDir() + QStringLiteral("/validate_ber.py")});
+        m_proc.start(pythonExecutable(), {QStringLiteral("-u"), scriptDir() + QStringLiteral("/validate_ber.py")});
         if (!m_proc.waitForStarted(10000))
             return false;
         return readLine(20000) == QByteArrayLiteral("VALIDATOR READY");
@@ -52,7 +52,9 @@ public:
         return readLine(timeoutMs);
     }
 
-    QString stderrText() { return QString::fromUtf8(m_proc.readAllStandardError()); }
+    QString stderrText() {
+        return QString::fromUtf8(m_proc.readAllStandardError());
+    }
 
     ~BerValidator() {
         if (m_proc.state() != QProcess::NotRunning) {
@@ -86,10 +88,9 @@ public:
 
     bool start(int timeoutSec = 600) {
         m_proc.setProcessChannelMode(QProcess::SeparateChannels);
-        m_proc.start(pythonExecutable(),
-                     {QStringLiteral("-u"), scriptDir() + QStringLiteral("/responder.py"),
-                      QStringLiteral("--community"), m_community, QStringLiteral("--timeout"),
-                      QString::number(timeoutSec)});
+        m_proc.start(pythonExecutable(), {QStringLiteral("-u"), scriptDir() + QStringLiteral("/responder.py"),
+                                          QStringLiteral("--community"), m_community, QStringLiteral("--timeout"),
+                                          QString::number(timeoutSec)});
         if (!m_proc.waitForStarted(10000))
             return false;
         QDeadlineTimer deadline(20000);
@@ -110,10 +111,18 @@ public:
         return false;
     }
 
-    QString host() const { return m_host; }
-    quint16 port() const { return m_port; }
-    QString community() const { return m_community; }
-    QString stderrText() { return QString::fromUtf8(m_proc.readAllStandardError()); }
+    QString host() const {
+        return m_host;
+    }
+    quint16 port() const {
+        return m_port;
+    }
+    QString community() const {
+        return m_community;
+    }
+    QString stderrText() {
+        return QString::fromUtf8(m_proc.readAllStandardError());
+    }
 
     ~PysnmpResponder() {
         if (m_proc.state() != QProcess::NotRunning) {
@@ -133,8 +142,7 @@ private:
 // True when the resolved python can import pysnmp+pyasn1; use with QSKIP.
 inline bool pythonUsable() {
     QProcess probe;
-    probe.start(pythonExecutable(),
-                {QStringLiteral("-c"), QStringLiteral("import pysnmp, pyasn1")});
+    probe.start(pythonExecutable(), {QStringLiteral("-c"), QStringLiteral("import pysnmp, pyasn1")});
     return probe.waitForFinished(15000) && probe.exitCode() == 0;
 }
 

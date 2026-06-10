@@ -245,13 +245,19 @@ public:
         return request(makeGetStyle(PduType::GetNextRequest, std::move(oids)), st);
     }
 
-    // RFC 3416 §4.2.3 (v2c only).
+    // RFC 3416 §4.2.3. v2c only: on a v1 session this is rejected up front
+    // with Kind::Mismatch — qsnmp does NOT silently downgrade getBulk to
+    // getNext (the result shapes differ); walk() is the API that adapts
+    // its iteration verb to the session version [compliance CX-1].
     QtCoroutine::QTask<SnmpResult<QList<VarBind>>> getBulk(QList<Oid> oids, qint32 nonRepeaters, qint32 maxRepetitions,
                                                            std::stop_token st = {}) {
+        if (m_config.version == Version::V1)
+            co_return std::unexpected(QSnmpError::mismatch(
+                QStringLiteral("GetBulkRequest requires SNMPv2c (RFC 3416 §4.2.3); use getNext or walk on v1")));
         Pdu pdu = makeGetStyle(PduType::GetBulkRequest, std::move(oids));
         pdu.nonRepeaters = nonRepeaters;
         pdu.maxRepetitions = maxRepetitions;
-        return request(std::move(pdu), st);
+        co_return co_await request(std::move(pdu), st);
     }
 
     // RFC 3416 §4.2.5.
