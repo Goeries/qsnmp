@@ -443,3 +443,24 @@ Byte-exactness: known-answer encodings in codec tests
 (`tests/test_wire.cpp`, `tests/test_message.cpp`, KAT vectors generated
 from pysnmp) plus the smoke-test hand-verified GetRequest pinned in
 `gen_corpus.py`.
+
+Thread-safety (README "Thread affinity" claim — `request_stop()` from any
+thread, resume marshalled to the owning thread): evidenced by
+`test_transport::cancellationFromAnotherThread` and
+`test_session::cancellationFromAnotherThreadLooped` — 25 iterations each
+of a real `std::thread` stopping a pending request, delays cycling
+{0,1,3,10,30} ms to land the stop before the first await, mid-await, and
+racing the event loop. Verified under ThreadSanitizer (g++-14
+`-fsanitize=thread`), independently re-run by team-lead: ZERO warnings
+implicate qsnmp or qtcoroutine code. TSan methodology (do not
+re-derive): (1) concatenate `external/qtcoroutine/tests/tsan.supp` with
+`tests/tsan.supp` (system-library `called_from_lib` entries — libgio/
+libglib/libgobject/libpxbackend/libQt6Test); (2) on WSL run via
+`setarch $(uname -m) -R` (ASLR breaks TSan's memory mappings); (3)
+residual reports, if any, have their racing accesses entirely inside
+unsymbolized glib/gio worker internals — allocator chunks recycled with
+synchronization TSan cannot see without an instrumented glib; some evade
+`called_from_lib:` matching because the racing stacks carry no symbols.
+qsnmp/qtcoroutine are header-only and fully instrumented in the test
+binaries, so project races cannot hide behind the suppressions. A fully
+clean unsuppressed run would require a TSan-instrumented Qt/glib build.

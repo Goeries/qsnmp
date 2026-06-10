@@ -489,7 +489,7 @@ inline std::optional<qint32> peekRequestId(QByteArrayView datagram) noexcept {
 // walk as peekRequestId, stopping at the community field. Returns a view
 // INTO `datagram` (valid only while the datagram bytes live) so the caller
 // can compare without allocating; mismatches are dropped without consuming
-// the pending request (RFC 1157 §4.1.1 discard rule). nullopt for anything
+// the pending request (RFC 1157 §4.1 receive step 3 discard rule). nullopt for anything
 // that does not parse that far — including v3 messages, whose msgGlobalData
 // SEQUENCE sits where v1/v2c put the community. Never throws.
 [[nodiscard]] inline std::optional<QByteArrayView> peekCommunity(QByteArrayView datagram) noexcept {

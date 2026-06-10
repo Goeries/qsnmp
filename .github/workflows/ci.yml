@@ -59,6 +59,34 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure -LE interop
 
+  tsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build qt6-base-dev
+      # Recent kernels randomize mmap with more entropy than libtsan's
+      # shadow-memory layout tolerates (same workaround as qtcoroutine CI).
+      - name: Lower ASLR entropy for TSan
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=g++-14
+          -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+      - name: Build
+        run: cmake --build build
+      - name: Test (unit, excluding interop)
+        env:
+          # Both suppression sets target uninstrumented system libs only;
+          # a report with any frame in qsnmp/qtcoroutine code still fails.
+          TSAN_OPTIONS: suppressions=${{ github.workspace }}/tsan-combined.supp
+        run: |
+          cat external/qtcoroutine/tests/tsan.supp tests/tsan.supp > tsan-combined.supp
+          ctest --test-dir build --output-on-failure -LE interop
+
   interop:
     runs-on: ubuntu-24.04
     steps:
