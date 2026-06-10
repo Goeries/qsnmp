@@ -161,6 +161,12 @@ add("rb5_indefinite_length", "RB-5",
     "indefinite-length (0x80) top-level SEQUENCE — encoder-side prohibition "
     "only (RFC 3417 §8); liberal receive ruled correct",
     b"\x30\x80" + GOOD[2:] + b"\x00\x00", expect="answer-allowed")
+# RFC 3417 §8(1) explicitly PERMITS more-than-minimal length octets in the
+# definite-long form — this is a valid SNMP message under every policy
+# variant discussed; the agent MUST answer it.
+add("rb5_nonminimal_length", "RB-5",
+    "outer SEQUENCE length in long form 0x81 0x27 (minimal would be 0x27)",
+    b"\x30\x81" + bytes([GOOD[1]]) + GOOD[2:], expect="must-answer")
 # RFC 3417 §8(2) companion form: constructed-form OCTET STRING (tag 0x24)
 # for the community. Under DEV-2 (liberal receive, FINAL ruling) either a
 # drop (decoder rejects constructed primitives) or a normal answer is

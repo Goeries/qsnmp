@@ -52,19 +52,14 @@ int main(int argc, char ** argv) {
          QStringLiteral("UDP port to serve (161 needs privileges; default is not)."),
          QStringLiteral("port"),
          QStringLiteral("10161")},
-        {{"c", "community"},
-         QStringLiteral("Read community."),
-         QStringLiteral("community"),
-         QStringLiteral("public")},
+        {{"c", "community"}, QStringLiteral("Read community."), QStringLiteral("community"), QStringLiteral("public")},
         {{"w", "write-community"},
          QStringLiteral("Write community (omit for a read-only agent)."),
          QStringLiteral("community")},
         {QStringLiteral("trap-target"),
          QStringLiteral("host:port to notify with coldStart on startup (e.g. 127.0.0.1:10162)."),
          QStringLiteral("endpoint")},
-        {QStringLiteral("trap-version"),
-         QStringLiteral("Notification version: 1 or 2c."),
-         QStringLiteral("version"),
+        {QStringLiteral("trap-version"), QStringLiteral("Notification version: 1 or 2c."), QStringLiteral("version"),
          QStringLiteral("2c")},
     });
     parser.process(app);
@@ -104,8 +99,7 @@ int main(int argc, char ** argv) {
     // Coroutine-backed value: the serve loop suspends while this runs, so a
     // slow source (hardware register, subprocess, another protocol) never
     // blocks the thread. Concurrent requests wait in the listener's queue.
-    agent.mib().insert(oid("1.3.6.1.4.1.4242.1.4.0"),
-                       QSnmpMibRegistry::AsyncReader([]() -> QtCoroutine::QTask<Value> {
+    agent.mib().insert(oid("1.3.6.1.4.1.4242.1.4.0"), QSnmpMibRegistry::AsyncReader([]() -> QtCoroutine::QTask<Value> {
                            co_await QtCoroutine::sleep(5ms); // pretend this is slow I/O
                            co_return Value::gauge32(42);
                        }));

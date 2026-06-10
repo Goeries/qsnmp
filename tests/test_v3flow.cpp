@@ -61,11 +61,21 @@ public:
         m_time = 1;
     }
 
-    QByteArray engineId() const { return m_engineId; }
-    int received() const { return m_received; }
-    int verifiedRequests() const { return m_verified; }
-    int discoveryProbes() const { return m_probes; }
-    int notInTimeWindowReports() const { return m_timeReports; }
+    QByteArray engineId() const {
+        return m_engineId;
+    }
+    int received() const {
+        return m_received;
+    }
+    int verifiedRequests() const {
+        return m_verified;
+    }
+    int discoveryProbes() const {
+        return m_probes;
+    }
+    int notInTimeWindowReports() const {
+        return m_timeReports;
+    }
     bool sendUnauthenticatedForgery = false; // inject a forged plain Response first
     qint32 advertisedMaxSize = 65507;
 
@@ -410,8 +420,8 @@ private slots:
     }
 
     void engineIdentityFileBacked() {
-        const QString path = QDir::temp().filePath(
-            QStringLiteral("qsnmp-engine-test-%1").arg(QRandomGenerator::global()->generate()));
+        const QString path =
+            QDir::temp().filePath(QStringLiteral("qsnmp-engine-test-%1").arg(QRandomGenerator::global()->generate()));
         const auto cleanup = qScopeGuard([&path] { QFile::remove(path); });
 
         auto first = QSnmpEngineIdentity::startWithFile(path);

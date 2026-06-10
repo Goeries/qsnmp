@@ -249,7 +249,7 @@ using SnmpResult = std::expected<T, QSnmpError>;
 // ------------------------------------------------------------------
 
 struct QSnmpSessionConfig {
-    Endpoint target; // port 0 means the SNMP default, 161
+    Endpoint target;                // port 0 means the SNMP default, 161
     Version version = Version::V2c; // community sessions; ignored when v3User is set
     QByteArray community = QByteArrayLiteral("public");
     QSnmpRetryPolicy retry{};                         // 1 s × 3 retries
@@ -588,15 +588,15 @@ private:
         if (!bytes)
             co_return std::unexpected(QSnmpError::fromDecode(bytes.error()));
         if (bytes->size() > m_engine.peerMaxMsgSize)
-            co_return std::unexpected(QSnmpError::fromTransport(QSnmpTransportError{
-                TransportErrorKind::MessageTooLarge,
-                QStringLiteral("encoded message (%1 bytes) exceeds the peer's msgMaxSize (%2)")
-                    .arg(bytes->size())
-                    .arg(m_engine.peerMaxMsgSize),
-                0}));
+            co_return std::unexpected(QSnmpError::fromTransport(
+                QSnmpTransportError{TransportErrorKind::MessageTooLarge,
+                                    QStringLiteral("encoded message (%1 bytes) exceeds the peer's msgMaxSize (%2)")
+                                        .arg(bytes->size())
+                                        .arg(m_engine.peerMaxMsgSize),
+                                    0}));
 
-        auto raw = co_await m_transport.sendRequest(*bytes, m_config.target, msgId, m_config.retry, st,
-                                                    std::move(filter));
+        auto raw =
+            co_await m_transport.sendRequest(*bytes, m_config.target, msgId, m_config.retry, st, std::move(filter));
         if (!raw)
             co_return std::unexpected(QSnmpError::fromTransport(std::move(raw.error())));
         co_return std::move(*raw);
@@ -676,9 +676,8 @@ private:
                 co_return std::unexpected(
                     QSnmpError::security(QStringLiteral("time synchronization failed: unusable reply")));
             if (rsp->pdu.type == PduType::Report) {
-                const auto stat = rsp->pdu.varbinds.isEmpty()
-                                      ? std::optional<usm::UsmStat>{}
-                                      : usm::usmStatFromOid(rsp->pdu.varbinds.first().oid);
+                const auto stat = rsp->pdu.varbinds.isEmpty() ? std::optional<usm::UsmStat>{}
+                                                              : usm::usmStatFromOid(rsp->pdu.varbinds.first().oid);
                 if (stat != usm::UsmStat::NotInTimeWindows)
                     co_return std::unexpected(reportError(stat));
             }
@@ -739,8 +738,8 @@ private:
             pdu.requestId = m_transport.allocateRequestId();
             msg.scopedPduData = ScopedPdu{m_engine.engineId, m_config.contextName, pdu};
 
-            auto filter = user.securityLevel != SecurityLevel::NoAuthNoPriv ? v3AuthFilter()
-                                                                            : QSnmpTransport::ResponseFilter{};
+            auto filter =
+                user.securityLevel != SecurityLevel::NoAuthNoPriv ? v3AuthFilter() : QSnmpTransport::ResponseFilter{};
             auto raw = co_await exchangeV3(std::move(msg), std::move(filter), st);
             if (!raw)
                 co_return std::unexpected(raw.error());
@@ -749,8 +748,7 @@ private:
                 co_return std::unexpected(QSnmpError::fromDecode(resp.error()));
             if (resp->isEncrypted()) {
                 if (auto dec = usm::decryptInMessage(*resp, m_engine.privKey, user.privProtocol); !dec)
-                    co_return std::unexpected(QSnmpError::security(dec.error().text(),
-                                                                   usm::UsmStat::DecryptionErrors));
+                    co_return std::unexpected(QSnmpError::security(dec.error().text(), usm::UsmStat::DecryptionErrors));
             }
             const ScopedPdu * sp = resp->scopedPdu();
             if (sp == nullptr)
@@ -778,9 +776,8 @@ private:
             }
 
             if (sp->pdu.type != PduType::Response)
-                co_return std::unexpected(
-                    QSnmpError::mismatch(QStringLiteral("expected a Response-PDU, got PDU type %1")
-                                             .arg(static_cast<int>(sp->pdu.type))));
+                co_return std::unexpected(QSnmpError::mismatch(
+                    QStringLiteral("expected a Response-PDU, got PDU type %1").arg(static_cast<int>(sp->pdu.type))));
             if (sp->pdu.requestId != pdu.requestId)
                 co_return std::unexpected(
                     QSnmpError::mismatch(QStringLiteral("response request-id %1 does not echo request %2")

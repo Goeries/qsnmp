@@ -213,7 +213,10 @@ private:
 
         std::expected<QByteArray, Error> encoded;
         if (request.securityLevel == SecurityLevel::AuthPriv) {
-            if (auto sealed = usm::encryptInMessage(reply, m_privKey, m_priv, ++m_salt); !sealed) {
+            // salt is taken by reference and incremented by the codec on
+            // each successful encryption — no caller-side ++ (reuse-safety
+            // lives in one place).
+            if (auto sealed = usm::encryptInMessage(reply, m_privKey, m_priv, m_salt); !sealed) {
                 m_stats.errors << QStringLiteral("encrypt: %1").arg(sealed.error().text());
                 return;
             }
@@ -239,7 +242,7 @@ private:
     QByteArray m_engineId;
     QByteArray m_authKey;
     QByteArray m_privKey;
-    quint64 m_salt = 0x71534e4d50333133ULL; // arbitrary non-zero start
+    quint64 m_salt = 0x71534e4d50333133ULL; // arbitrary start; codec increments per use
     QSnmpDatagramListener m_listener;
     Stats m_stats;
     std::stop_source m_stop;

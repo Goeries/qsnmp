@@ -86,6 +86,61 @@ RFC 3416 §4.2.6, then runs the normal verb core — the transport's
 retransmission machinery doubles as the inform delivery guarantee, and
 the Response echo from the receiver is the acknowledgment (§4.2.7).
 
+## SNMPv3 flow (task #12, on the task #6 USM primitives)
+
+Setting `QSnmpSessionConfig::v3User` switches the session to SNMPv3 — the
+same verbs (and walk, and sendInform) run unchanged over the v3 envelope.
+The transport is constructed with `peekMsgId` instead of `peekRequestId`:
+msgID is the v3 correlation key (always plaintext, while the inner
+request-id may be encrypted) — this is what the `CorrelationIdPeek`
+generalization existed for.
+
+Per-session non-authoritative state (`V3EngineState`): discovered
+engineID, boots/time with a local extrapolation timer, localized keys
+(derived once per engineID), the privacy salt counter (random start,
+consumed-and-incremented by `usm::encryptInMessage` — never reused under a
+key), and the peer's negotiated msgMaxSize (`min(ours, theirs)`; oversize
+requests fail typed before sending).
+
+Request flow (RFC 3414 §3.2, non-authoritative):
+
+1. **Discovery** (§4): noAuthNoPriv probe with empty engineID → the
+   engine's unauthenticated `usmStatsUnknownEngineIDs` Report carries its
+   snmpEngineID. Keys localize now. The Report's boots/time are
+   **deliberately not adopted** — it is unauthenticated, and a spoofed
+   clock would poison the timeline (§3.2.7b updates only from authentic
+   messages).
+2. **Time sync** (§2.3, auth levels only): signed request with
+   boots/time = 0 → the engine's **signed** `usmStatsNotInTimeWindows`
+   Report (verified by the response filter) carries the real clock.
+3. **The request**: sign per securityLevel (`usm::encodeSigned`), encrypt
+   first for authPriv (`usm::encryptInMessage`). The transport
+   `ResponseFilter` is the v3 authenticity gate: it accepts datagrams that
+   verify with the session key, plus the unauthenticated identity-level
+   Reports an engine *cannot* sign (UnknownEngineIDs, UnknownUserNames,
+   UnsupportedSecLevels); forged noAuthNoPriv "Responses" are dropped
+   without consuming the request — same defense as the community filter.
+4. **Report handling**: `usmStatsNotInTimeWindows` → adopt the (verified)
+   clock and retry once; `usmStatsUnknownEngineIDs` → rediscover once
+   (engine identity changed, e.g. replaced hardware); anything else (or a
+   second occurrence) → typed `Kind::Security` error carrying the
+   `usm::UsmStat`. Verified responses keep the timeline fresh (§3.2.7b).
+
+Credential validation (`QSnmpV3User::validate`) fails fast — including
+authPriv requested on a build without `QSNMP_WITH_PRIVACY` — before any
+datagram is sent.
+
+### Authoritative engine identity (`qsnmp/engineidentity.hpp`)
+
+`QSnmpEngineIdentity` packages the agent-side state v3 serving will need:
+RFC 3411 §5 engineID generation (enterprise | 0x80, format 5, CSPRNG
+octets), the persisted snmpEngineBoots counter (incremented per start;
+**refuses to start if persistence fails** — an unsaved boots counter
+breaks replay protection), monotonic engineTime with the §2.2 rollover
+(boots++ at 2³¹−1 s), and the ±150 s `inTimeWindow` check. Pluggable
+load/save callbacks with a file-backed convenience factory. The agent
+engine adopts this when it grows v3 serving.
+
 ## QSnmpTrapListener
 
 Binds (default `162`) a `QSnmpDatagramListener` in pull mode;

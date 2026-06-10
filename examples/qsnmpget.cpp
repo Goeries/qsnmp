@@ -57,6 +57,11 @@ int main(int argc, char ** argv) {
          QStringLiteral("Retransmissions after the first attempt."),
          QStringLiteral("n"),
          QStringLiteral("3")},
+        {{"u", "user"}, QStringLiteral("v3: USM user name."), QStringLiteral("name")},
+        {QStringLiteral("auth"), QStringLiteral("v3: auth protocol (md5|sha|sha256|sha512)."), QStringLiteral("proto")},
+        {{"A", "auth-pass"}, QStringLiteral("v3: authentication password."), QStringLiteral("pass")},
+        {QStringLiteral("priv"), QStringLiteral("v3: privacy protocol (aes|des)."), QStringLiteral("proto")},
+        {{"X", "priv-pass"}, QStringLiteral("v3: privacy password."), QStringLiteral("pass")},
     });
     parser.addPositionalArgument(QStringLiteral("host"), QStringLiteral("Agent host (IP address or name)."));
     parser.addPositionalArgument(QStringLiteral("oid"), QStringLiteral("Object identifier(s), dotted form."),
@@ -68,9 +73,44 @@ int main(int argc, char ** argv) {
         parser.showHelp(1);
 
     const auto version = versionFromString(parser.value("version"));
-    if (!version || *version == Version::V3) { // v3 sessions arrive with task #12
-        std::fprintf(stderr, "qsnmpget: unsupported version '%s' (use 1 or 2c)\n", qPrintable(parser.value("version")));
+    if (!version) {
+        std::fprintf(stderr, "qsnmpget: unsupported version '%s' (use 1, 2c or 3)\n",
+                     qPrintable(parser.value("version")));
         return 1;
+    }
+    std::optional<QSnmpV3User> v3User;
+    if (*version == Version::V3) {
+        QSnmpV3User user;
+        user.userName = parser.value("user").toUtf8();
+        const QString auth = parser.value("auth").toLower();
+        if (auth == QLatin1String("md5"))
+            user.authProtocol = usm::AuthProtocol::Md5;
+        else if (auth == QLatin1String("sha") || auth == QLatin1String("sha1"))
+            user.authProtocol = usm::AuthProtocol::Sha1;
+        else if (auth == QLatin1String("sha256"))
+            user.authProtocol = usm::AuthProtocol::Sha256;
+        else if (auth == QLatin1String("sha512"))
+            user.authProtocol = usm::AuthProtocol::Sha512;
+        else if (!auth.isEmpty()) {
+            std::fprintf(stderr, "qsnmpget: unknown auth protocol '%s'\n", qPrintable(auth));
+            return 1;
+        }
+        user.authPassword = parser.value("auth-pass").toUtf8();
+        const QString priv = parser.value("priv").toLower();
+        if (priv == QLatin1String("aes") || priv == QLatin1String("aes128"))
+            user.privProtocol = usm::PrivProtocol::Aes128;
+        else if (priv == QLatin1String("des"))
+            user.privProtocol = usm::PrivProtocol::Des;
+        else if (!priv.isEmpty()) {
+            std::fprintf(stderr, "qsnmpget: unknown priv protocol '%s'\n", qPrintable(priv));
+            return 1;
+        }
+        user.privPassword = parser.value("priv-pass").toUtf8();
+        // Security level follows the supplied credentials, net-snmp style.
+        user.securityLevel = user.privProtocol != usm::PrivProtocol::None ? SecurityLevel::AuthPriv
+                             : user.authProtocol != usm::AuthProtocol::None ? SecurityLevel::AuthNoPriv
+                                                                            : SecurityLevel::NoAuthNoPriv;
+        v3User = std::move(user);
     }
 
     const auto address = resolve(args[0]);
@@ -94,6 +134,7 @@ int main(int argc, char ** argv) {
     config.version = *version;
     config.community = parser.value("community").toUtf8();
     config.retry = {std::chrono::milliseconds(parser.value("timeout").toInt()), parser.value("retries").toInt()};
+    config.v3User = std::move(v3User);
     QSnmpSession session(config);
 
     // The synchronous bridge: spins the event loop until the task settles.

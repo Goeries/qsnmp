@@ -201,6 +201,12 @@ private:
                                            .arg(int(firstPdu->errorStatus))
                                            .arg(firstPdu->errorIndex));
             m_extraAnswers += 1;
+        } else if (expect == QStringLiteral("must-answer")) {
+            // Valid-SNMP corpus entries (e.g. legal non-minimal length
+            // octets, RFC 3417 §8(1)): the corpus datagram MUST be answered.
+            if (replies.size() != 2)
+                return QStringLiteral("expected an answer + canary, got %1 datagram(s)").arg(replies.size());
+            m_extraAnswers += 1;
         } else if (expect == QStringLiteral("answer-allowed")) {
             if (replies.size() > 2)
                 return QStringLiteral("%1 datagrams received").arg(replies.size());
