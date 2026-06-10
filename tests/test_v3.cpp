@@ -60,9 +60,8 @@ struct AuthCase {
     usm::AuthProtocol proto;
 };
 constexpr AuthCase authCases[] = {
-    {"md5", usm::AuthProtocol::Md5},       {"sha1", usm::AuthProtocol::Sha1},
-    {"sha224", usm::AuthProtocol::Sha224}, {"sha256", usm::AuthProtocol::Sha256},
-    {"sha384", usm::AuthProtocol::Sha384}, {"sha512", usm::AuthProtocol::Sha512},
+    {"md5", usm::AuthProtocol::Md5},       {"sha1", usm::AuthProtocol::Sha1},     {"sha224", usm::AuthProtocol::Sha224},
+    {"sha256", usm::AuthProtocol::Sha256}, {"sha384", usm::AuthProtocol::Sha384}, {"sha512", usm::AuthProtocol::Sha512},
 };
 
 } // namespace
@@ -95,10 +94,10 @@ private slots:
         const QByteArray engineId = kat("engine_id");
         for (const auto & c : authCases) {
             for (const char * pw : {"maplesyrup", "newsyrup"}) {
-                const QByteArray kuName = QStringLiteral("%1.%2.ku").arg(QLatin1StringView(c.prefix),
-                                                                         QLatin1StringView(pw)).toLatin1();
-                const QByteArray kulName = QStringLiteral("%1.%2.kul").arg(QLatin1StringView(c.prefix),
-                                                                           QLatin1StringView(pw)).toLatin1();
+                const QByteArray kuName =
+                    QStringLiteral("%1.%2.ku").arg(QLatin1StringView(c.prefix), QLatin1StringView(pw)).toLatin1();
+                const QByteArray kulName =
+                    QStringLiteral("%1.%2.kul").arg(QLatin1StringView(c.prefix), QLatin1StringView(pw)).toLatin1();
                 if (g_kats.contains(QString::fromLatin1(kulName))) {
                     QCOMPARE(usm::localizedKeyFromPassword(pw, engineId, c.proto).toHex(),
                              kat(kulName.constData()).toHex());
@@ -206,8 +205,7 @@ private slots:
 
     void verifyRejectsMacLengthMismatch() {
         const auto md5Key = usm::localizedKeyFromPassword("maplesyrup", kat("engine_id"), usm::AuthProtocol::Md5);
-        const auto shaKey =
-            usm::localizedKeyFromPassword("maplesyrup", kat("engine_id"), usm::AuthProtocol::Sha224);
+        const auto shaKey = usm::localizedKeyFromPassword("maplesyrup", kat("engine_id"), usm::AuthProtocol::Sha224);
         auto signedBytes = usm::encodeSigned(sampleAuthMessage(), md5Key, usm::AuthProtocol::Md5);
         QVERIFY(signedBytes.has_value());
         // 12-octet field, but SHA-224 expects 16: must fail before comparing.
@@ -232,8 +230,7 @@ private slots:
             QSKIP("built without QSNMP_WITH_PRIVACY");
         QVERIFY2(crypto::aes128CfbStatus().available, qPrintable(crypto::aes128CfbStatus().detail));
 
-        const auto authKey =
-            usm::localizedKeyFromPassword("maplesyrup", kat("engine_id"), usm::AuthProtocol::Sha1);
+        const auto authKey = usm::localizedKeyFromPassword("maplesyrup", kat("engine_id"), usm::AuthProtocol::Sha1);
         const auto privKey = authKey; // first 16 octets used
 
         V3Message msg = sampleAuthMessage();
@@ -260,8 +257,7 @@ private slots:
 
         // Wrong key produces garbage that cannot parse as a ScopedPDU.
         auto received2 = V3Message::decode(*wireBytes);
-        const auto wrongKey =
-            usm::localizedKeyFromPassword("newsyrup", kat("engine_id"), usm::AuthProtocol::Sha1);
+        const auto wrongKey = usm::localizedKeyFromPassword("newsyrup", kat("engine_id"), usm::AuthProtocol::Sha1);
         QVERIFY(!usm::decryptInMessage(*received2, wrongKey, usm::PrivProtocol::Aes128).has_value());
     }
 
@@ -292,12 +288,91 @@ private slots:
         QCOMPARE(*received->scopedPdu(), original); // pad tolerated, content intact
     }
 
+    // ---- pysnmp-produced messages (cross-implementation evidence) --------------- //
+
+    void verifyAndDecryptPysnmpMessages_data() {
+        QTest::addColumn<QString>("vectorName");
+        QTest::addColumn<int>("authProto");
+        QTest::addColumn<int>("privProto"); // -1 = authNoPriv
+        QTest::addColumn<QByteArray>("userName");
+        QTest::newRow("authNoPriv sha1") << QStringLiteral("v3_authnopriv_sha1") << int(usm::AuthProtocol::Sha1) << -1
+                                         << QByteArray("bert");
+        QTest::newRow("authPriv sha1+aes") << QStringLiteral("v3_authpriv_sha1_aes") << int(usm::AuthProtocol::Sha1)
+                                           << int(usm::PrivProtocol::Aes128) << QByteArray("bert");
+        QTest::newRow("authPriv md5+des") << QStringLiteral("v3_authpriv_md5_des") << int(usm::AuthProtocol::Md5)
+                                          << int(usm::PrivProtocol::Des) << QByteArray("kate");
+        QTest::newRow("authPriv sha512+aes")
+            << QStringLiteral("v3_authpriv_sha512_aes") << int(usm::AuthProtocol::Sha512)
+            << int(usm::PrivProtocol::Aes128) << QByteArray("sam");
+    }
+
+    void verifyAndDecryptPysnmpMessages() {
+        QFETCH(QString, vectorName);
+        QFETCH(int, authProto);
+        QFETCH(int, privProto);
+        QFETCH(QByteArray, userName);
+        const auto proto = static_cast<usm::AuthProtocol>(authProto);
+
+        const QString path = QFINDTESTDATA("data/v3_pysnmp_vectors.txt");
+        QVERIFY(!path.isEmpty());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly | QIODevice::Text));
+        QByteArray datagram;
+        while (!f.atEnd()) {
+            const QByteArray line = f.readLine().trimmed();
+            if (line.startsWith(vectorName.toLatin1() + " ="))
+                datagram = QByteArray::fromHex(line.mid(line.indexOf('=') + 1).trimmed());
+        }
+        QVERIFY2(!datagram.isEmpty(), "vector not found in v3_pysnmp_vectors.txt");
+
+        // Envelope decodes; header fields match the generator's parameters.
+        auto msg = V3Message::decode(datagram);
+        QVERIFY2(msg.has_value(), qPrintable(msg ? QString() : msg.error().text()));
+        QCOMPARE(msg->usm.userName, userName);
+        QCOMPARE(msg->usm.engineId, kat("engine_id"));
+        QCOMPARE(msg->securityModel, 3);
+        QCOMPARE(msg->securityLevel, privProto < 0 ? SecurityLevel::AuthNoPriv : SecurityLevel::AuthPriv);
+        QCOMPARE(peekMsgId(datagram).value(), msg->msgId);
+
+        // pysnmp's HMAC verifies with the RFC 3414 A.2-derived key.
+        const QByteArray authKey = usm::localizedKeyFromPassword("maplesyrup", kat("engine_id"), proto);
+        auto verdict = usm::verify(datagram, authKey, proto);
+        QVERIFY2(verdict.has_value(), qPrintable(verdict ? QString() : verdict.error().text()));
+        // ...and a tampered copy does not.
+        QByteArray tampered = datagram;
+        tampered[tampered.size() - 1] = static_cast<char>(tampered[tampered.size() - 1] ^ 0x01);
+        QVERIFY(!usm::verify(tampered, authKey, proto).has_value());
+
+        if (privProto < 0) {
+            QVERIFY(!msg->isEncrypted());
+        } else {
+            if (!crypto::privacyCompiled)
+                QSKIP("built without QSNMP_WITH_PRIVACY");
+            const auto priv = static_cast<usm::PrivProtocol>(privProto);
+            if (priv == usm::PrivProtocol::Des && !crypto::desCbcStatus().available)
+                QSKIP("DES-CBC unavailable (OpenSSL legacy provider not loaded)");
+            QVERIFY(msg->isEncrypted());
+            auto dec = usm::decryptInMessage(*msg, authKey, priv);
+            QVERIFY2(dec.has_value(), qPrintable(dec ? QString() : dec.error().text()));
+        }
+
+        // Whether it arrived in plaintext or was just decrypted: the inner
+        // PDU must be the generator's GetRequest.
+        const ScopedPdu * sp = msg->scopedPdu();
+        QVERIFY(sp);
+        QCOMPARE(sp->contextEngineId, kat("engine_id"));
+        QCOMPARE(sp->pdu.type, PduType::GetRequest);
+        QCOMPARE(sp->pdu.requestId, 0x0a0b0c0d);
+        QCOMPARE(sp->pdu.varbinds.size(), 1);
+        QCOMPARE(sp->pdu.varbinds[0].oid.toString(), QStringLiteral("1.3.6.1.2.1.1.1.0"));
+        QVERIFY(sp->pdu.varbinds[0].value.isNull());
+    }
+
     // ---- usmStats mapping ------------------------------------------------------------//
 
     void usmStatOids() {
         using usm::UsmStat;
-        QCOMPARE(usm::usmStatsOid(UsmStat::UnknownEngineIds).toString(),
-                 QStringLiteral("1.3.6.1.6.3.15.1.1.4.0"));
+        QCOMPARE(usm::usmStatsOid(UsmStat::UnknownEngineIds).toString(), QStringLiteral("1.3.6.1.6.3.15.1.1.4.0"));
         for (int i = 0; i < 6; ++i) {
             const auto stat = static_cast<UsmStat>(i);
             QCOMPARE(usm::usmStatFromOid(usm::usmStatsOid(stat)).value(), stat);

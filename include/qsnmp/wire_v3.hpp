@@ -74,8 +74,7 @@ inline asn1::result<std::vector<std::byte>> encode(const v3_message & m) {
     return asn1::ber_codec::encode(m);
 }
 
-inline asn1::result<usm_security_parameters> decode_usm(asn1::bytes_view berDocument,
-                                                        asn1::decode_options opt = {}) {
+inline asn1::result<usm_security_parameters> decode_usm(asn1::bytes_view berDocument, asn1::decode_options opt = {}) {
     return asn1::ber_codec::decode<usm_security_parameters>(berDocument, opt);
 }
 

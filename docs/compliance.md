@@ -69,7 +69,7 @@ them.
 |----|-------------|------|--------|-------|
 | TM-1 | Each message serialized with BER onto a single UDP datagram (serialization algorithm of RFC 3417 §8); one message per datagram, no spanning | 3417 §3.1; 3416 §2.4 | ☐ | |
 | TM-2 | Command responder (Agent) listens on UDP 161 by default; notification receiver listens on UDP 162 by default — both configurable | 3417 §3.2; 1157 §4 | ☐ | tests use ephemeral ports |
-| TM-3 | Must accept messages up to and including 484 octets; SHOULD accept ≥ 1472; larger encouraged | 3417 §3.2 | ☐ | `maxDatagramSize=65507` / `minimumMessageSize=484` exported with RFC cite (transport.hpp); receive-side large-datagram assertion lands with corpus case rb13_64k |
+| TM-3 | Must accept messages up to and including 484 octets; SHOULD accept ≥ 1472; larger encouraged | 3417 §3.2 | ✔ | `maxDatagramSize=65507` / `minimumMessageSize=484` exported (transport.hpp); 65507-byte receive exercised by corpus rb13_64k (whole datagram read, no truncation, correctly rejected for trailing bytes) |
 | TM-4 | Never generate a message exceeding the receiver's stated/assumed max message size | 3416 §2.3 | ☐ | |
 | TM-5 | GetBulk callers should bound max-repetitions to limit fragmentation risk | 3416 §2.3 | ☐ | Manager API guidance, not hard fail |
 | TM-6 | Response message MUST be sent from the same transport address (IP+port) the request was sent to | 1157 §4.1 step 4 | ☐ | transport primitive ✔ (`listenerSendsFromBoundPort`, test_transport); agent-side usage verified with task #8 |
@@ -177,7 +177,7 @@ them.
 | CX-2 | Agent answering a v1 request MUST NOT return any Counter64 var-bind | 3584 §4.2.2.1 | ✔ | qsnmp-agent-side: test_interop_agent counter64V1Get + walkV1SkipsCounter64 (no Counter64 in any v1 response) |
 | CX-3 | v1 Get naming a Counter64 instance → noSuchName + index | 3584 §4.2.2.1 | ✔ | BOTH sides: test_interop_manager counter64V1NoSuchName (pysnmp agent) + test_interop_agent counter64V1Get (qsnmp agent) |
 | CX-4 | v1 GetNext skips Counter64 instances entirely (as if not in view); if nothing else remains → noSuchName | 3584 §4.2.2.1 | ✔ | BOTH sides: walkV1SkipsCounter64 in test_interop_manager (pysnmp agent) and test_interop_agent (qsnmp agent, .7.0→.9.0 gap asserted) |
-| CX-5 | v1 request containing a Counter64 VALUE is ill-formed: discard, NO response, increment snmpInASNParseErrs | 3584 §4.2.2.1 | ☐ | robustness corpus case |
+| CX-5 | v1 request containing a Counter64 VALUE is ill-formed: discard, NO response, increment snmpInASNParseErrs | 3584 §4.2.2.1 | ✔ | corpus rb7 vs live agent (test_robustness_agent): dropped, counted, no response |
 | CX-6 | v1 response mapping: noSuchObject/noSuchInstance → noSuchName; endOfMibView → noSuchName; error-index = position of exception var-bind; request var-bind list echoed verbatim | 3584 §4.2.2.2, §4.2.2.3/4 | ☐ | |
 | CX-7 | v2→v1 error-status mapping table: wrongValue/wrongEncoding/wrongType/wrongLength/inconsistentValue → badValue; noAccess/notWritable/noCreation/inconsistentName/authorizationError → noSuchName; resourceUnavailable/commitFailed/undoFailed → genErr; noError/tooBig/genErr unchanged | 3584 §4.4 | ✔ | wrongType→badValue and notWritable→noSuchName verified live (test_interop_agent setWrongTypeV1/setReadOnlyV1); full-table unit coverage in agent tests (test_agent, codec/agent-owned) |
 | CX-8 | v1 error responses (any non-noError status): var-bind list of response = var-bind list of request, exactly | 3584 §4.2.2.3–5; 1157 §4.1 | ☐ | |
@@ -194,20 +194,20 @@ allocate unboundedly, or send a response to an undecodable message.**
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| RB-1 | Undecodable Message (truncated TLV, garbage, bad tag, length overrun) → silent discard, no response, count snmpInASNParseErrs | 1157 §4.1 step 1 | ☐ | corpus: truncation at every byte offset of a valid message |
-| RB-2 | Unknown/unsupported version → silent discard (snmpInBadVersions) | 1157 §4.1 step 2 | ☐ | corpus: version 2, 3 (when v3 absent), 99, negative, huge |
+| RB-1 | Undecodable Message (truncated TLV, garbage, bad tag, length overrun) → silent discard, no response, count snmpInASNParseErrs | 1157 §4.1 step 1 | ✔ | test_robustness_agent: all 46 truncations + garbage/bad-tag/length-overrun cases silently dropped, agent answers canary correctly after each |
+| RB-2 | Unknown/unsupported version → silent discard (snmpInBadVersions) | 1157 §4.1 step 2 | ✔ | corpus rb2_*: versions 2/3/99/negative/2^40 all dropped |
 | RB-3 | Unknown community → discard, optionally authenticationFailure trap, never an error response (snmpInBadCommunityNames) | 1157 §4.1 step 3 | ✔ | qsnmp agent: test_interop_agent wrongCommunityDropped (manager times out, stats().authenticationFailures increments, NT-6 hook fires, no response sent); pysnmp same (selftest) |
-| RB-4 | PDU layer parse failure after Message parse OK → silent discard | 1157 §4.1 step 4 | ☐ | corpus: valid wrapper, corrupt PDU body |
-| RB-5 | Huge/absurd BER lengths (e.g. 0x84 FF FF FF FF), nesting depth bombs, indefinite length (forbidden in BER for SNMP primitives per definite-length serialization) → bounded-memory rejection | 3417 §3.1 | ☐ | reuse asn1 fuzz corpus approach; deterministic with g++-14 |
-| RB-6 | Oversized OIDs (>128 subids, subid > 2^32−1), oversized OCTET STRING (>65535 in ObjectSyntax) → parse error path, no crash | 3416 §3, §4.1 | ☐ | |
-| RB-7 | v1 message containing Counter64 anywhere → discard, no response | 3584 §4.2.2.1 | ☐ | duplicate of CX-5, listed here for the corpus |
-| RB-8 | PDU type invalid for message version (GetBulk/Inform/v2-Trap/Report in v1 message; v1 Trap [4] in v2c message) → discard or report per processing model; never process as valid | 3584 §4.1, §5.2.1 | ☐ | |
+| RB-4 | PDU layer parse failure after Message parse OK → silent discard | 1157 §4.1 step 4 | ✔ | corpus rb4_*: unknown PDU tag, primitive data field, missing fields, bad varbind list — all dropped |
+| RB-5 | Huge/absurd BER lengths (e.g. 0x84 FF FF FF FF), nesting depth bombs, indefinite length (forbidden: RFC 3417 §8(1)) → bounded-memory rejection | 3417 §3.1, §8(1) | ✘ | partial: 4 GiB length claim + 10000-header bomb + 2000-deep well-formed nesting all rejected without crash or stack overflow ✔; **indefinite-length message is ANSWERED — deviation, task #15** (XFAIL in test_robustness_agent) |
+| RB-6 | Oversized OIDs (>128 subids, subid > 2^32−1), oversized OCTET STRING (>65535 in ObjectSyntax) → parse error path, no crash | 3416 §3, §4.1 | ✘ | oversized OCTET STRING + overwide Counter32 dropped ✔; **both oversized-OID cases are ANSWERED (and the >128-subid name echoed back out) — deviation, task #14** (XFAIL); Oid stores quint64 arcs, isValid() checks X.660 only |
+| RB-7 | v1 message containing Counter64 anywhere → discard, no response | 3584 §4.2.2.1 | ✔ | corpus rb7: v1 SET carrying Counter64 silently dropped — CX-5 agent-side verified |
+| RB-8 | PDU type invalid for message version (GetBulk/Inform/v2-Trap/Report in v1 message; v1 Trap [4] in v2c message) → discard or report per processing model; never process as valid | 3584 §4.1, §5.2.1 | ✔ | corpus rb8_*: all five cross-version cases dropped |
 | RB-9 | Manager: Response with unknown request-id → discard silently, no callback fired | 3416 §4.1 | ✔ | transport layer: `stats().droppedUnmatched` asserted in test_transport (qa-verified); corpus rb9_unsolicited_response re-checks end-to-end |
 | RB-10 | Manager: Response from unexpected source address/port → discard (anti-spoofing; correlate on (request-id, peer)) | 1157 §4.1 step 4 | ✔ | `stats().droppedWrongSource` asserted in test_transport (reply from different socket discarded); qa-verified |
 | RB-11 | Manager: duplicate Response to one request → second copy ignored | 3416 §4.1 | ✔ | late/duplicate counted as droppedUnmatched, asserted in test_transport; qa-verified |
 | RB-12 | Manager: malformed Response (bad types in var-binds, exception markers in requests, error-index out of range) surfaces as decode error, not UB | 3416 §4.2 | ☐ | |
-| RB-13 | Empty datagram, 1-byte datagram, datagram larger than 64 KiB reassembled UDP max → graceful rejection | 3417 §3.2 | ☐ | |
-| RB-14 | Trailing garbage after a well-formed Message in the same datagram → policy: reject (strict) — one message per datagram | 3417 §3.1 | ☐ | decide + document; net-snmp ignores trailing bytes, pysnmp rejects |
+| RB-13 | Empty datagram, 1-byte datagram, datagram larger than 64 KiB reassembled UDP max → graceful rejection | 3417 §3.2 | ✔ | corpus rb13_*: empty, 1-byte, and 65507-byte datagrams all handled; the 65507 case also discharges the TM-3 large-receive proof |
+| RB-14 | Trailing garbage after a well-formed Message in the same datagram → policy: reject (strict) — one message per datagram | 3417 §3.1 | ✔ | corpus rb14_*: trailing garbage and two-concatenated-messages both rejected — strict policy confirmed in behavior (net-snmp ignores trailing; pysnmp and qsnmp reject) |
 
 ## 11. Counters (RFC 3418 instrumentation hooks)
 
@@ -313,12 +313,24 @@ Interop suite (task #7), `tests/interop/`, CTest label "interop":
   lossless §3.2→§3.1 v1-trap round-trip and Counter64-in-v1 rejection;
   pysnmp `send_notif.py` → QSnmpTrapListener (v1 trap §3.1 synthesis,
   v2c trap, inform acknowledged — sender exit 0 proves the ack). 8 rows.
+- `test_interop_v3` — task #13 (authored by codec, verified by qa):
+  fake authoritative engine from USM primitives vs a real pysnmp v3
+  manager — discovery Report, time-sync, HMAC verify both directions,
+  encrypt/decrypt; noAuthNoPriv / authNoPriv(MD5, SHA1) /
+  authPriv(SHA1+AES128, MD5+DES). Tamper rejection covered by the
+  per-byte sweep in `tests/test_v3.cpp`.
 - pure-python harness self-test: `selftest.py` (40 cases), proves both
   python sides without qsnmp.
-- PENDING slices: v3/USM — primitive-level evidence in task #13
-  (`test_interop_v3.cpp`, fake authoritative engine vs real pysnmp v3
-  manager), product-level QSnmpAgent/QSnmpSession USM matrix stays in
+- PENDING slice: product-level QSnmpAgent/QSnmpSession USM matrix in
   task #7 once #12 lands.
+
+Robustness runner (task #8): `tests/robustness/test_robustness_agent`
+(CTest label "robustness") — generates the corpus at test time, fires
+all cases at a live QSnmpAgent with a per-case canary; asserts
+no-response + agent-alive + correct-canary per case and drop-stats
+afterwards. Result 2026-06-10: 75/79 clean, 3 XFAIL (tasks #14, #15),
+1 ruled answer-allowed (proposed RAT-4). XPASS fails the test, so fixes
+force XFAIL-list cleanup.
 
 Robustness corpus (task #8): `tests/robustness/gen_corpus.py` — 79
 deterministic malformed datagrams keyed to RB-* rows + manifest.json;

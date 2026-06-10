@@ -204,10 +204,14 @@ add("rb9_unsolicited_response", "RB-9",
             pdu(0xA2, 0x7654, varbind(SYSDESCR, tlv(0x04, b"spoof")))))
 
 # RB-12: malformed responses (manager-side decode) ----------------------------
+# Agent ruling (proposed RAT-4): the value field of get-class requests is
+# ignored per RFC 3416 §4.2, and the exception marker is valid ASN.1 within
+# the VarBind CHOICE, so an agent MAY answer normally. Manager-side decode
+# of exception markers outside Response-PDUs remains strict.
 add("rb12_exception_in_request", "RB-12",
     "noSuchObject exception marker inside a GetRequest",
     message(1, b"public", pdu(0xA0, 1, varbind(SYSDESCR, b"\x80\x00"))),
-    expect="decode-error-or-discard")
+    expect="answer-allowed")
 add("rb12_error_index_negative", "RB-12", "Response with error-index -1",
     message(1, b"public",
             pdu(0xA2, 1, varbind(SYSDESCR, NULL), error_status=5,

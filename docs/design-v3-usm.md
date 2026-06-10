@@ -1,6 +1,15 @@
-# qsnmp SNMPv3 + USM — design prep (task #6, pre-implementation)
+# qsnmp SNMPv3 + USM — design and implementation notes (task #6)
 
-Status: DESIGN ONLY — authorized by team-lead while #6 is blocked on #4/#5.
+Status: IMPLEMENTED — wire_v3.hpp, v3message.hpp, usm.hpp, test_v3.cpp
+(20 cases). The usm.hpp signatures are STABLE as of task #6 completion
+(consumed by #12 flow layer and #13 interop evidence). Cross-validation
+against pysnmp 7.1 holds in BOTH directions at primitive level:
+qsnmp verifies+decrypts pysnmp-produced messages (committed vectors in
+tests/data/v3_pysnmp_vectors.txt: authNoPriv SHA1, authPriv SHA1+AES /
+MD5+DES / SHA512+AES), and pysnmp's auth/priv services accept and decrypt
+qsnmp-produced messages (tamper rejected). Interop nuance worth keeping:
+pysnmp ALWAYS pads CBC-DES (a full block even when aligned) — legal under
+RFC 3414 §8.1.1.2; decryptInMessage tolerates a 1..8 octet pad.
 Owner: codec. References: RFC 3412 (message processing), RFC 3414 (USM),
 RFC 3826 (AES-128 priv), RFC 7860 (HMAC-SHA-2 auth).
 

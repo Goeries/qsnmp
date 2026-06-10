@@ -53,11 +53,11 @@ struct ScopedPdu {
 };
 
 struct V3Message {
-    qint32 msgId = 0;            // 0..2147483647; transport correlation key (peekMsgId)
-    qint32 msgMaxSize = 65507;   // 484..2147483647
-    bool reportable = false;     // msgFlags bit 2
+    qint32 msgId = 0;                                          // 0..2147483647; transport correlation key (peekMsgId)
+    qint32 msgMaxSize = 65507;                                 // 484..2147483647
+    bool reportable = false;                                   // msgFlags bit 2
     SecurityLevel securityLevel = SecurityLevel::NoAuthNoPriv; // msgFlags bits 0-1
-    qint32 securityModel = 3;    // 3 = USM
+    qint32 securityModel = 3;                                  // 3 = USM
     UsmParameters usm;
     std::variant<ScopedPdu, QByteArray> scopedPduData; // plaintext | encryptedPDU
 
@@ -80,7 +80,7 @@ struct V3Message {
     }
 
     [[nodiscard]] std::optional<Error> validate() const;
-    [[nodiscard]] std::expected<QByteArray, Error> encode() const; // no crypto
+    [[nodiscard]] std::expected<QByteArray, Error> encode() const;                        // no crypto
     [[nodiscard]] static std::expected<V3Message, Error> decode(QByteArrayView datagram); // no crypto
 
     friend bool operator==(const V3Message &, const V3Message &) = default;
@@ -113,8 +113,7 @@ inline std::optional<Error> V3Message::validate() const {
     if (msgId < 0)
         return Error::semantic(QStringLiteral("msgID %1 out of range 0..2147483647 (RFC 3412 §6.2)").arg(msgId));
     if (msgMaxSize < 484)
-        return Error::semantic(
-            QStringLiteral("msgMaxSize %1 below the RFC 3412 §6.3 minimum of 484").arg(msgMaxSize));
+        return Error::semantic(QStringLiteral("msgMaxSize %1 below the RFC 3412 §6.3 minimum of 484").arg(msgMaxSize));
     if (securityModel < 1) // 0 is reserved; any positive model is representable
         return Error::semantic(QStringLiteral("invalid msgSecurityModel %1").arg(securityModel));
     if (usm.engineId.size() > 32)
@@ -125,8 +124,7 @@ inline std::optional<Error> V3Message::validate() const {
         return Error::semantic(QStringLiteral("engineBoots/engineTime must be non-negative (RFC 3414 §2.2)"));
     if (isEncrypted()) {
         if (securityLevel != SecurityLevel::AuthPriv)
-            return Error::semantic(
-                QStringLiteral("encrypted ScopedPduData requires the authPriv security level"));
+            return Error::semantic(QStringLiteral("encrypted ScopedPduData requires the authPriv security level"));
         if (std::get<QByteArray>(scopedPduData).isEmpty())
             return Error::semantic(QStringLiteral("encryptedPDU is empty"));
         return std::nullopt;
@@ -146,8 +144,11 @@ inline std::expected<QByteArray, Error> V3Message::encode() const {
         return std::unexpected(*err);
 
     // USM parameters: their own BER document, nested as an OCTET STRING.
-    wire::usm_security_parameters wireUsm{detail::view(usm.engineId), usm.engineBoots,        usm.engineTime,
-                                          detail::view(usm.userName), detail::view(usm.authParams),
+    wire::usm_security_parameters wireUsm{detail::view(usm.engineId),
+                                          usm.engineBoots,
+                                          usm.engineTime,
+                                          detail::view(usm.userName),
+                                          detail::view(usm.authParams),
                                           detail::view(usm.privParams)};
     auto usmBytes = wire::encode(wireUsm);
     if (!usmBytes)
@@ -171,8 +172,8 @@ inline std::expected<QByteArray, Error> V3Message::encode() const {
         auto wirePdus = detail::pduToWire(sp->pdu);
         if (!wirePdus)
             return std::unexpected(wirePdus.error());
-        wm.msg_data = wire::scoped_pdu{detail::view(sp->contextEngineId), detail::view(sp->contextName),
-                                       std::move(*wirePdus)};
+        wm.msg_data =
+            wire::scoped_pdu{detail::view(sp->contextEngineId), detail::view(sp->contextName), std::move(*wirePdus)};
     } else {
         wm.msg_data = detail::view(std::get<QByteArray>(scopedPduData));
     }
@@ -203,12 +204,12 @@ inline std::expected<V3Message, Error> V3Message::decode(QByteArrayView datagram
     const bool auth = (flags & wire::flag_auth) != 0;
     const bool priv = (flags & wire::flag_priv) != 0;
     if (priv && !auth)
-        return std::unexpected(Error::semantic(
-            QStringLiteral("invalid msgFlags 0x%1: privFlag without authFlag (RFC 3412 §7.2.5)")
-                .arg(flags, 2, 16, QLatin1Char('0'))));
+        return std::unexpected(
+            Error::semantic(QStringLiteral("invalid msgFlags 0x%1: privFlag without authFlag (RFC 3412 §7.2.5)")
+                                .arg(flags, 2, 16, QLatin1Char('0'))));
     out.reportable = (flags & wire::flag_reportable) != 0;
-    out.securityLevel = priv ? SecurityLevel::AuthPriv
-                             : (auth ? SecurityLevel::AuthNoPriv : SecurityLevel::NoAuthNoPriv);
+    out.securityLevel =
+        priv ? SecurityLevel::AuthPriv : (auth ? SecurityLevel::AuthNoPriv : SecurityLevel::NoAuthNoPriv);
     out.securityModel = wm->msg_global_data.msg_security_model;
 
     // USM parameters: nested BER document inside the OCTET STRING. Only

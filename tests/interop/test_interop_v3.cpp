@@ -57,7 +57,7 @@ public:
         int macFailures = 0;       // inbound HMACs that did NOT (must stay 0)
         int decryptedRequests = 0; // inbound encryptedPDUs opened
         int servedResponses = 0;
-        QStringList errors;        // anything unexpected, for diagnostics
+        QStringList errors; // anything unexpected, for diagnostics
     };
 
     FakeAuthoritativeEngine(usm::AuthProtocol auth, usm::PrivProtocol priv)
@@ -115,8 +115,8 @@ private:
             return;
         }
         if (msg.usm.engineId != m_engineId) {
-            m_stats.errors << QStringLiteral("request for foreign engine %1")
-                                  .arg(QString::fromLatin1(msg.usm.engineId.toHex()));
+            m_stats.errors
+                << QStringLiteral("request for foreign engine %1").arg(QString::fromLatin1(msg.usm.engineId.toHex()));
             return;
         }
 
@@ -145,8 +145,10 @@ private:
 
         // Time synchronization (§3.2 step 7): out-of-window authenticated
         // requests earn a SIGNED notInTimeWindows Report with our clock.
-        if (m_auth != usm::AuthProtocol::None &&
-            !usm::inTimeWindow(msg.usm.engineBoots, msg.usm.engineTime, kBoots, kTime)) {
+        const auto inWindow = [](qint32 boots, qint32 time) {
+            return boots == kBoots && (time >= kTime ? time - kTime : kTime - time) <= 150;
+        };
+        if (m_auth != usm::AuthProtocol::None && !inWindow(msg.usm.engineBoots, msg.usm.engineTime)) {
             ++m_stats.timeSyncReports;
             sendReport(msg, usm::UsmStat::NotInTimeWindows, m_stats.timeSyncReports,
                        /*sign=*/true, peer);
@@ -206,9 +208,8 @@ private:
         reply.usm.engineBoots = kBoots;
         reply.usm.engineTime = kTime;
         reply.usm.userName = request.usm.userName;
-        reply.scopedPduData =
-            ScopedPdu{scoped->contextEngineId.isEmpty() ? m_engineId : scoped->contextEngineId,
-                      scoped->contextName, std::move(response)};
+        reply.scopedPduData = ScopedPdu{scoped->contextEngineId.isEmpty() ? m_engineId : scoped->contextEngineId,
+                                        scoped->contextName, std::move(response)};
 
         std::expected<QByteArray, Error> encoded;
         if (request.securityLevel == SecurityLevel::AuthPriv) {
@@ -240,7 +241,6 @@ private:
     QByteArray m_privKey;
     quint64 m_salt = 0x71534e4d50333133ULL; // arbitrary non-zero start
     QSnmpDatagramListener m_listener;
-    QSnmpDatagramListener::Stats * m_unused = nullptr;
     Stats m_stats;
     std::stop_source m_stop;
     std::optional<QTask<void>> m_serveTask; // last member: destroyed first
@@ -286,9 +286,10 @@ private:
         QVERIFY(engine.start());
         const ManagerRun run = runManager(engine.port(), seclevel);
         const auto & stats = engine.stats();
-        const QString diagnostics = QStringLiteral("exit=%1 out=[%2] err=[%3] engineErrors=[%4]")
-                                        .arg(run.exitCode)
-                                        .arg(run.out.trimmed(), run.err.trimmed(), stats.errors.join(QStringLiteral("; ")));
+        const QString diagnostics =
+            QStringLiteral("exit=%1 out=[%2] err=[%3] engineErrors=[%4]")
+                .arg(run.exitCode)
+                .arg(run.out.trimmed(), run.err.trimmed(), stats.errors.join(QStringLiteral("; ")));
 
         QVERIFY2(stats.macFailures == 0, qPrintable(diagnostics));
         QVERIFY2(run.exitCode == 0, qPrintable(diagnostics));
@@ -323,7 +324,7 @@ private slots:
     void authPrivSha1Aes128() {
         if (!crypto::aes128CfbStatus())
             QSKIP("AES-128-CFB unavailable (built without QSNMP_WITH_PRIVACY?)");
-        exchange(usm::AuthProtocol::Sha1, usm::PrivProtocol::Aes, QStringLiteral("authPriv-sha-aes"));
+        exchange(usm::AuthProtocol::Sha1, usm::PrivProtocol::Aes128, QStringLiteral("authPriv-sha-aes"));
     }
 
     void authPrivMd5Des() {

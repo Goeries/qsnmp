@@ -1,0 +1,26 @@
+# SNMPv3/USM messages PRODUCED BY pysnmp 7.1.x (rfc3414 SnmpUSMSecurityModel.
+# generate_request_message + pysnmpcrypto), captured 2026-06-10 for qsnmp
+# cross-validation: qsnmp must verify the HMAC and decrypt the payload of
+# every message below. Generator: /tmp/qsnmp-v3-gen.py (session scratch);
+# regeneration needs pysnmp>=7.1 with pysnmpcrypto.
+#
+# Common parameters:
+#   authoritative engine ID : 000000000000000000000002 (the RFC 3414 A.3 one)
+#   engineBoots / engineTime: 0 / 0 (fresh engine; values carried in-message)
+#   all passwords           : "maplesyrup" (auth and priv alike)
+#   inner PDU               : GetRequest, request-id 0x0a0b0c0d,
+#                             varbind 1.3.6.1.2.1.1.1.0 = Null
+#   contextEngineId         : 000000000000000000000002, contextName empty
+#
+# Per-message credentials:
+#   user bert: auth HMAC-SHA-96  (Sha1),   priv AES-128-CFB
+#   user kate: auth HMAC-MD5-96  (Md5),    priv CBC-DES
+#   user sam : auth HMAC-384-SHA-512 (Sha512), priv AES-128-CFB
+
+v3_authnopriv_sha1 = 3072020103300f02021001020300ffe3040105020103042c302a040c000000000000000000000002020100020100040462657274040c7d3e0a90c0abdc5981cc734b0400302e040c0000000000000000000000020400a01c02040a0b0c0d020100020100300e300c06082b060102010101000500
+
+v3_authpriv_sha1_aes = 307c020103300f02021002020300ffe304010702010304343032040c000000000000000000000002020100020100040462657274040c7cb569ff4d81b22d6a3b7e750408f2fbe91c4a03212f0430f1f5950426bcf0386b73f82c7270fb339284efe279c484f4bc311e01d3efd0298f2514d5183583fe7de7ba824d026703
+
+v3_authpriv_md5_des = 308184020103300f02021003020300ffe304010702010304343032040c00000000000000000000000202010002010004046b617465040c52d24ecb0e19a2671e6461830408000000004b7fc3b9043848db9b8cab2603101551e4f362e2c087d35fc1fb343e71d84745f12423892543c1285897398862cc3265d86117c6f14bbffec94ba866be4e
+
+v3_authpriv_sha512_aes = 30819f020103300f02021004020300ffe304010702010304573055040c000000000000000000000002020100020100040373616d04301259e54f46bfb098fda414bb1112c02c68bbe762055fd4f42b23e697eef80dc8387c6a5446f014407b454db3306edc600408f2fbe91c4a0321300430c6a3e28a1ebe04da83e0c465260a3de2f60bdf329a3b5677bde16285ce227debb871f9b1308003d615c340cfc232e4a8

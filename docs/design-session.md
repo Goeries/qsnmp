@@ -71,6 +71,12 @@ error-status mapping → varbinds
   `Oid::operator<=>`) aborts with `Mismatch` — a looping agent would
   otherwise walk forever (RFC 3416 §4.2.2.1).
 - `options.maxResults` bounds collection (0 = whole subtree).
+- Prefix roots shorter than two arcs (`walk(Oid{1})` = walk everything
+  under iso) are normalized to an encodable initial cursor by appending
+  0-arcs ("1" → "1.0") — X.690 packs the first two arcs into one octet, so
+  a 1-arc OID cannot appear as a varbind name; the normalized request is
+  byte-identical to what net-snmp sends for the same walk. Subtree
+  membership still checks against the original root.
 
 ### sendInform(trapOid, varbinds)
 

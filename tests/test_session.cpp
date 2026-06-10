@@ -468,6 +468,30 @@ private slots:
         QVERIFY(r.error().text().contains(QStringLiteral("non-increasing")));
     }
 
+    void walkFromOneArcPrefixRoot() {
+        // A 1-arc root like "1" cannot itself appear as a BER varbind name
+        // (X.690 packs the first two arcs into one octet) — walk must
+        // normalize the initial cursor (to "1.0") instead of failing to
+        // encode the request.
+        const QList<VarBind> table{
+            {oid("1.3.6.1.9.1"), Value::integer(1)},
+            {oid("1.3.6.1.9.2"), Value::integer(2)},
+        };
+        FakeAgent agent([&](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            for (const VarBind & vb : table)
+                if (req.varbinds[0].oid < vb.oid)
+                    return respond(m, {vb});
+            return respond(m, {VarBind{table.last().oid, Value::endOfMibView()}});
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.walk(Oid{1}, {.maxRepetitions = 1}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 2);
+        QCOMPARE(r->first().oid, table[0].oid);
+    }
+
     void walkRespectsMaxResults() {
         FakeAgent agent([n = quint64(0)](const Message & m) mutable -> std::optional<Message> {
             ++n; // endless increasing subtree

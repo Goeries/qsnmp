@@ -276,7 +276,16 @@ public:
     QtCoroutine::QTask<SnmpResult<QList<VarBind>>> walk(Oid root, QSnmpWalkOptions options = {},
                                                         std::stop_token st = {}) {
         QList<VarBind> out;
+        // A walk root is a subtree prefix and may have fewer than the two
+        // arcs BER can encode (X.690 packs the first two arcs into one
+        // octet) — walking "1" must not fail on an unencodable varbind
+        // name. Normalize the initial cursor by descending with 0-arcs:
+        // getNext("1.0") is byte-identical on the wire to what mature
+        // implementations send when walking "1". Subtree membership is
+        // still checked against the original `root`.
         Oid cursor = root;
+        while (cursor.size() < 2)
+            cursor = cursor.appended(0);
         const bool bulk = m_config.version != Version::V1 && options.useGetBulk;
         for (;;) {
             SnmpResult<QList<VarBind>> batch =

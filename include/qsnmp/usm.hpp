@@ -154,8 +154,7 @@ inline std::optional<QCryptographicHash::Algorithm> qtAlgorithm(AuthProtocol p) 
 
 // Truncated HMAC over `message`, whose msgAuthenticationParameters field must
 // already be zero-filled (RFC 3414 §6.3.1 / RFC 7860 §4.2.1).
-[[nodiscard]] inline QByteArray computeMac(QByteArrayView message, QByteArrayView localizedKey,
-                                           AuthProtocol proto) {
+[[nodiscard]] inline QByteArray computeMac(QByteArrayView message, QByteArrayView localizedKey, AuthProtocol proto) {
     const auto alg = detail::qtAlgorithm(proto);
     if (!alg || localizedKey.size() != keyLength(proto))
         return {};
@@ -222,10 +221,9 @@ inline std::optional<std::pair<qsizetype, qsizetype>> locateAuthParams(QByteArra
     if (proto == AuthProtocol::None)
         return std::unexpected(Error::semantic(QStringLiteral("encodeSigned requires an auth protocol")));
     if (localizedAuthKey.size() != keyLength(proto))
-        return std::unexpected(
-            Error::semantic(QStringLiteral("auth key must be %1 octets for this protocol, got %2")
-                                .arg(keyLength(proto))
-                                .arg(localizedAuthKey.size())));
+        return std::unexpected(Error::semantic(QStringLiteral("auth key must be %1 octets for this protocol, got %2")
+                                                   .arg(keyLength(proto))
+                                                   .arg(localizedAuthKey.size())));
     if (msg.securityLevel == SecurityLevel::NoAuthNoPriv)
         return std::unexpected(
             Error::semantic(QStringLiteral("message security level is noAuthNoPriv; nothing to sign")));
@@ -252,26 +250,23 @@ inline std::optional<std::pair<qsizetype, qsizetype>> locateAuthParams(QByteArra
     if (proto == AuthProtocol::None)
         return std::unexpected(Error::semantic(QStringLiteral("verify requires an auth protocol")));
     if (localizedAuthKey.size() != keyLength(proto))
-        return std::unexpected(
-            Error::semantic(QStringLiteral("auth key must be %1 octets for this protocol, got %2")
-                                .arg(keyLength(proto))
-                                .arg(localizedAuthKey.size())));
+        return std::unexpected(Error::semantic(QStringLiteral("auth key must be %1 octets for this protocol, got %2")
+                                                   .arg(keyLength(proto))
+                                                   .arg(localizedAuthKey.size())));
     const auto field = detail::locateAuthParams(datagram);
     if (!field)
         return std::unexpected(
             Error::semantic(QStringLiteral("no authentication parameters field found (usmStatsWrongDigests)")));
     if (field->second != macLength(proto))
-        return std::unexpected(
-            Error::semantic(QStringLiteral("authentication parameters are %1 octets, expected %2 "
-                                           "(usmStatsWrongDigests)")
-                                .arg(field->second)
-                                .arg(macLength(proto))));
+        return std::unexpected(Error::semantic(QStringLiteral("authentication parameters are %1 octets, expected %2 "
+                                                              "(usmStatsWrongDigests)")
+                                                   .arg(field->second)
+                                                   .arg(macLength(proto))));
     QByteArray zeroed(datagram.data(), datagram.size());
     const QByteArray received = zeroed.mid(field->first, field->second);
     std::memset(zeroed.data() + field->first, 0, static_cast<std::size_t>(field->second));
     if (!macEqual(computeMac(zeroed, localizedAuthKey, proto), received))
-        return std::unexpected(
-            Error::semantic(QStringLiteral("message authentication failed (usmStatsWrongDigests)")));
+        return std::unexpected(Error::semantic(QStringLiteral("message authentication failed (usmStatsWrongDigests)")));
     return {};
 }
 
@@ -320,22 +315,20 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
     }
 
     if (EVP_CipherInit_ex2(guards.ctx, cipher, reinterpret_cast<const unsigned char *>(op.key.constData()),
-                           reinterpret_cast<const unsigned char *>(op.iv.constData()), encrypt ? 1 : 0,
-                           nullptr) != 1)
+                           reinterpret_cast<const unsigned char *>(op.iv.constData()), encrypt ? 1 : 0, nullptr) != 1)
         return std::unexpected(Error::semantic(QStringLiteral("cipher initialization failed")));
     EVP_CIPHER_CTX_set_padding(guards.ctx, 0); // padding is ours (DES) or absent (CFB)
 
     QByteArray out(input.size() + 16, Qt::Uninitialized);
     int len1 = 0;
     if (EVP_CipherUpdate(guards.ctx, reinterpret_cast<unsigned char *>(out.data()), &len1,
-                         reinterpret_cast<const unsigned char *>(input.data()),
-                         static_cast<int>(input.size())) != 1)
+                         reinterpret_cast<const unsigned char *>(input.data()), static_cast<int>(input.size())) != 1)
         return std::unexpected(Error::semantic(QStringLiteral("cipher update failed")));
     int len2 = 0;
     if (EVP_CipherFinal_ex(guards.ctx, reinterpret_cast<unsigned char *>(out.data()) + len1, &len2) != 1)
-        return std::unexpected(
-            Error::semantic(encrypt ? QStringLiteral("cipher finalization failed")
-                                    : QStringLiteral("decryption failed (usmStatsDecryptionErrors)")));
+        return std::unexpected(Error::semantic(encrypt
+                                                   ? QStringLiteral("cipher finalization failed")
+                                                   : QStringLiteral("decryption failed (usmStatsDecryptionErrors)")));
     out.truncate(len1 + len2);
     return out;
 }
@@ -345,9 +338,10 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
 // Encrypt an encoded ScopedPDU (RFC 3414 §8 / RFC 3826 §3). `salt` is a
 // monotonically increasing counter owned by the flow layer — never reuse a
 // value under the same key. IV construction happens in here.
-[[nodiscard]] inline std::expected<EncryptedScopedPdu, Error>
-encryptScopedPdu(QByteArrayView scopedPduBer, QByteArrayView localizedPrivKey, qint32 engineBoots,
-                 qint32 engineTime, quint64 salt, PrivProtocol proto) {
+[[nodiscard]] inline std::expected<EncryptedScopedPdu, Error> encryptScopedPdu(QByteArrayView scopedPduBer,
+                                                                               QByteArrayView localizedPrivKey,
+                                                                               qint32 engineBoots, qint32 engineTime,
+                                                                               quint64 salt, PrivProtocol proto) {
     if (proto == PrivProtocol::None)
         return std::unexpected(Error::semantic(QStringLiteral("encrypt requires a privacy protocol")));
     if (localizedPrivKey.size() < 16)
@@ -384,17 +378,18 @@ encryptScopedPdu(QByteArrayView scopedPduBer, QByteArrayView localizedPrivKey, q
     return out;
 }
 
-[[nodiscard]] inline std::expected<QByteArray, Error>
-decryptScopedPdu(QByteArrayView ciphertext, QByteArrayView localizedPrivKey, qint32 engineBoots,
-                 qint32 engineTime, QByteArrayView privParams, PrivProtocol proto) {
+[[nodiscard]] inline std::expected<QByteArray, Error> decryptScopedPdu(QByteArrayView ciphertext,
+                                                                       QByteArrayView localizedPrivKey,
+                                                                       qint32 engineBoots, qint32 engineTime,
+                                                                       QByteArrayView privParams, PrivProtocol proto) {
     if (proto == PrivProtocol::None)
         return std::unexpected(Error::semantic(QStringLiteral("decrypt requires a privacy protocol")));
     if (localizedPrivKey.size() < 16)
         return std::unexpected(Error::semantic(QStringLiteral("privacy key must be at least 16 octets")));
     if (privParams.size() != 8)
-        return std::unexpected(Error::semantic(
-            QStringLiteral("privacy parameters must be 8 octets, got %1 (usmStatsDecryptionErrors)")
-                .arg(privParams.size())));
+        return std::unexpected(
+            Error::semantic(QStringLiteral("privacy parameters must be 8 octets, got %1 (usmStatsDecryptionErrors)")
+                                .arg(privParams.size())));
 
     detail::CipherOp op;
     if (proto == PrivProtocol::Des) {
@@ -415,14 +410,14 @@ decryptScopedPdu(QByteArrayView ciphertext, QByteArrayView localizedPrivKey, qin
 
 #else // !QSNMP_HAS_PRIVACY
 
-[[nodiscard]] inline std::expected<EncryptedScopedPdu, Error>
-encryptScopedPdu(QByteArrayView, QByteArrayView, qint32, qint32, quint64, PrivProtocol) {
+[[nodiscard]] inline std::expected<EncryptedScopedPdu, Error> encryptScopedPdu(QByteArrayView, QByteArrayView, qint32,
+                                                                               qint32, quint64, PrivProtocol) {
     return std::unexpected(Error::semantic(QStringLiteral(
         "qsnmp was built without SNMPv3 privacy support (QSNMP_WITH_PRIVACY) — authPriv is unavailable")));
 }
 
-[[nodiscard]] inline std::expected<QByteArray, Error> decryptScopedPdu(QByteArrayView, QByteArrayView, qint32,
-                                                                       qint32, QByteArrayView, PrivProtocol) {
+[[nodiscard]] inline std::expected<QByteArray, Error> decryptScopedPdu(QByteArrayView, QByteArrayView, qint32, qint32,
+                                                                       QByteArrayView, PrivProtocol) {
     return std::unexpected(Error::semantic(QStringLiteral(
         "qsnmp was built without SNMPv3 privacy support (QSNMP_WITH_PRIVACY) — authPriv is unavailable")));
 }
@@ -474,11 +469,13 @@ encryptScopedPdu(QByteArrayView, QByteArrayView, qint32, qint32, quint64, PrivPr
     if (!partial)
         return std::unexpected(Error::ber(partial.error()));
     if (proto != PrivProtocol::Des && !partial->second.empty())
-        return std::unexpected(Error::semantic(
-            QStringLiteral("trailing bytes after decrypted ScopedPDU (usmStatsDecryptionErrors)")));
-    if (partial->second.size() >= 8)
-        return std::unexpected(Error::semantic(
-            QStringLiteral("excess padding after decrypted ScopedPDU (usmStatsDecryptionErrors)")));
+        return std::unexpected(
+            Error::semantic(QStringLiteral("trailing bytes after decrypted ScopedPDU (usmStatsDecryptionErrors)")));
+    // DES pad is 1..8 octets: senders that always pad (pysnmp) emit a full
+    // block even when the plaintext was already aligned (RFC 3414 §8.1.1.2).
+    if (partial->second.size() > 8)
+        return std::unexpected(
+            Error::semantic(QStringLiteral("excess padding after decrypted ScopedPDU (usmStatsDecryptionErrors)")));
     auto sp = qsnmp::detail::scopedPduFromWire(partial->first);
     if (!sp)
         return std::unexpected(sp.error());

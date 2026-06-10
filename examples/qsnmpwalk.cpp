@@ -89,7 +89,10 @@ int main(int argc, char ** argv) {
 
     const QString rootArg = args.size() > 1 ? args[1] : QStringLiteral("1.3.6.1.2.1");
     const auto root = Oid::fromString(rootArg);
-    if (!root || !root->isValid()) {
+    // A walk root is a subtree PREFIX, not an object instance — "1" (walk
+    // everything) is legitimate, so unlike qsnmpget we do not require
+    // isValid() here, only that it parsed non-empty.
+    if (!root || root->isEmpty()) {
         std::fprintf(stderr, "qsnmpwalk: invalid root OID '%s'\n", qPrintable(rootArg));
         return 1;
     }

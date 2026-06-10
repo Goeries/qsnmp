@@ -1,1 +1,2 @@
 pysnmp==7.1.27
+pysnmpcrypto  # SNMPv3 privacy (DES/AES) for the test_interop_v3 authPriv matrix
