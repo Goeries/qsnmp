@@ -12,10 +12,16 @@ Checks: >
   modernize-*,
   performance-*,
   -bugprone-easily-swappable-parameters,
+  -clang-analyzer-optin.cplusplus.UninitializedObject,
   -misc-include-cleaner,
   -misc-no-recursion,
   -misc-non-private-member-variables-in-classes,
   -modernize-use-trailing-return-type
+
+# UninitializedObject (opt-in, pedantic): its only hit is in a dependency
+# header (QtCoroutine's QSignalAwaitable m_ready — reported upstream), and
+# header-filter excludes for analyzer diagnostics need clang-tidy >= 19,
+# which would break the >= 18 floor above.
 
 WarningsAsErrors: '*'
 HeaderFilterRegex: 'include/qsnmp/'

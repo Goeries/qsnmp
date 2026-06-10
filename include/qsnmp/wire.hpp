@@ -114,6 +114,14 @@ inline constexpr std::int32_t version_2c = 1;
 // --- codec entry points ------------------------------------------------------//
 
 // Zero-copy decode: the result's asn1::bytes fields view `datagram`.
+//
+// LIFETIME: the buffer behind `datagram` must outlive every access to the
+// returned message (or call to_owned() first). The classic trap is decoding
+// from a TEMPORARY — e.g. decode(view(someFunctionReturningQByteArray())) —
+// which compiles fine and leaves every view dangling once the temporary is
+// destroyed at the end of the statement. Bind the buffer to a named local
+// whose scope covers the message's uses. (Public Message::decode does not
+// have this hazard: it deep-copies before returning.)
 inline asn1::result<message> decode(asn1::bytes_view datagram, asn1::decode_options opt = {}) {
     return asn1::ber_codec::decode<message>(datagram, opt);
 }

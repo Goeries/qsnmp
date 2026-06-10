@@ -1,0 +1,25 @@
+# Test-suite relaxations on top of the root config (same pattern as the
+# asn1 repo's tests/.clang-tidy).
+# - positional aggregate init mirrors SEQUENCE wire order in test vectors
+# - c-arrays are deliberate in known-answer test vectors
+# - the owning-copy in the KAT decode macros is deliberate (lifetime guard
+#   for the wire layer's zero-copy views — see task #19 / wire.hpp LIFETIME)
+# - macro args used as declarator identifiers cannot be parenthesized
+# - const/nodiscard/value-param polish is noise in test bodies
+# - unchecked-optional-access cannot see the QVERIFY(x.has_value())
+#   early-return guard preceding *x / x-> accesses
+# - DeadStores fires on `const bool ok = ...; Q_ASSERT(ok);` because
+#   Q_ASSERT compiles away in the Release build the tidy job uses
+---
+InheritParentConfig: true
+Checks: >
+  -bugprone-macro-parentheses,
+  -bugprone-unchecked-optional-access,
+  -clang-analyzer-deadcode.DeadStores,
+  -misc-const-correctness,
+  -modernize-avoid-c-arrays,
+  -modernize-return-braced-init-list,
+  -modernize-use-designated-initializers,
+  -modernize-use-nodiscard,
+  -performance-unnecessary-copy-initialization,
+  -performance-unnecessary-value-param

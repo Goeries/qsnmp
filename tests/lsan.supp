@@ -1,0 +1,18 @@
+# LeakSanitizer suppressions for the qsnmp test suite (ASan CI job).
+#
+# Scope: ONLY allocations originating in uninstrumented system libraries.
+# qsnmp/qtcoroutine are header-only and fully instrumented — a genuine
+# leak in project code is NOT covered by these entries and fails CI.
+#
+# Source of the noise (qa triage 2026-06-10): QNetworkProxyFactory's
+# system-proxy lookup (first socket use) initializes libproxy, whose
+# glib/gobject singletons live for the process lifetime and are reported
+# as direct/indirect leaks at exit. Affects every test that opens a
+# QUdpSocket; zero qsnmp frames in any report.
+#
+# CI usage: LSAN_OPTIONS=suppressions=$PWD/tests/lsan.supp
+leak:libpxbackend-1.0.so
+leak:libproxy.so
+leak:libglib-2.0.so
+leak:libgobject-2.0.so
+leak:libgio-2.0.so

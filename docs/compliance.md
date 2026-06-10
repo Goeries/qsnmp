@@ -435,10 +435,6 @@ must-answer), the 2^31 and negative GetBulk field probes, the
 duplicate-varbind SET (V2-SET-4), and the wrongType-on-SET ruling
 case (RAT-4).
 
-Robustness corpus (task #8): `tests/robustness/gen_corpus.py` — 79
-deterministic malformed datagrams keyed to RB-* rows + manifest.json;
-C++ runner pending task #5 (agent) for the live-socket half.
-
 Byte-exactness: known-answer encodings in codec tests
 (`tests/test_wire.cpp`, `tests/test_message.cpp`, KAT vectors generated
 from pysnmp) plus the smoke-test hand-verified GetRequest pinned in

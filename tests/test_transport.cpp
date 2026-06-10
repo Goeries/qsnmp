@@ -24,9 +24,7 @@ using qsnmp::Endpoint;
 using qsnmp::QSnmpDatagramListener;
 using qsnmp::QSnmpRetryPolicy;
 using qsnmp::QSnmpTransport;
-using qsnmp::QSnmpTransportError;
 using qsnmp::TransportErrorKind;
-using QtCoroutine::QTask;
 using QtCoroutine::waitFor;
 
 namespace {

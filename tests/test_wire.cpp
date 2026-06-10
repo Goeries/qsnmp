@@ -31,9 +31,15 @@ wire::ip_address ip4(unsigned char a, unsigned char b, unsigned char c, unsigned
     return wire::ip_address{asn1::bytes::copy(asn1::buffer_view(std::array<unsigned char, 4>{a, b, c, d}))};
 }
 
-// Decode a whole message, failing the test on error.
+// Decode a whole message, failing the test on error. The macro OWNS a copy
+// of the input bytes (buffer_<msgVar>) for the enclosing scope's lifetime:
+// the wire layer BORROWS from its input by design, so decoding from a
+// temporary QByteArray would leave every view in the result dangling — a
+// use-after-free that release builds survived by luck until ASan caught it.
+// QByteArray is implicitly shared, so the copy is a refcount bump.
 #define DECODE_OR_FAIL(msgVar, bytesQ)                                                                                 \
-    auto decoded_##msgVar = wire::decode(view(bytesQ));                                                                \
+    const QByteArray buffer_##msgVar = (bytesQ);                                                                       \
+    auto decoded_##msgVar = wire::decode(view(buffer_##msgVar));                                                       \
     QVERIFY2(decoded_##msgVar.has_value(),                                                                             \
              qPrintable(QStringLiteral("decode failed: %1 at offset %2")                                               \
                             .arg(QLatin1StringView(asn1::message(decoded_##msgVar.error().code)))                      \
@@ -269,22 +275,33 @@ private slots:
 
     // ---- ownership ------------------------------------------------------- //
 
+    // These two tests deliberately do NOT use DECODE_OR_FAIL: the macro
+    // keeps the decode buffer alive (that is its job), but here the buffer
+    // must genuinely DIE so that to_owned()'s detach guarantee is the only
+    // thing keeping the data valid — ASan turns any regression into a hard
+    // use-after-free instead of a lucky pass.
     void decodeIsZeroCopyUntilToOwned() {
-        auto buffer = QByteArray::fromHex(
-            "3081ae02010104067075626c6963a281a0020163020100020100308194300f06082b06010201010300430301e2403013060a2b"
-            "060102010202010a01410500ffffffff3012060a2b06010201020201050142043b9aca003012060a2b06010201041401010140"
-            "04c0a80101301306082b060104012a020044079f780442280000301706082b06010201010100040b4c696e75782071736e6d70"
-            "301606082b06010201010200060a2b06010401bf0803020a");
-        DECODE_OR_FAIL(m, buffer);
+        wire::message m;
+        {
+            // Heap storage scoped tighter than `m`; poisoned, then freed.
+            QByteArray buffer = QByteArray::fromHex(
+                "3081ae02010104067075626c6963a281a0020163020100020100308194300f06082b06010201010300430301e240301306"
+                "0a2b060102010202010a01410500ffffffff3012060a2b06010201020201050142043b9aca003012060a2b060102010414"
+                "0101014004c0a80101301306082b060104012a020044079f780442280000301706082b06010201010100040b4c696e7578"
+                "2071736e6d70301606082b06010201010200060a2b06010401bf0803020a");
+            auto decoded = wire::decode(view(buffer));
+            QVERIFY(decoded.has_value());
 
-        // Zero-copy claim: community is a view into `buffer`, not a copy.
-        QVERIFY(!m.community.owning());
+            // Zero-copy claim: community is a view into `buffer`, not a copy.
+            QVERIFY(!decoded->community.owning());
 
-        wire::to_owned(m);
-        QVERIFY(m.community.owning());
+            wire::to_owned(*decoded);
+            QVERIFY(decoded->community.owning());
 
-        // Clobber the source buffer; owned data must be unaffected.
-        buffer.fill('\xaa');
+            m = std::move(*decoded);
+            buffer.fill('\xaa'); // poison for non-sanitizer builds...
+        } // ...and free outright: any surviving view is now a hard UAF.
+
         const auto comm = m.community.span();
         QCOMPARE(QByteArray(reinterpret_cast<const char *>(comm.data()), static_cast<qsizetype>(comm.size())),
                  QByteArray("public"));
@@ -298,11 +315,16 @@ private slots:
     }
 
     void toOwnedDetachesV1TrapAgentAddr() {
-        auto buffer = QByteArray::fromHex("303702010004067075626c6963a42a06062b060104012a4004c000020102010602"
-                                          "0111430301e240300f300d06082b060104012a0100020107");
-        DECODE_OR_FAIL(m, buffer);
-        wire::to_owned(m);
-        buffer.fill('\xaa');
+        wire::message m;
+        {
+            QByteArray buffer = QByteArray::fromHex("303702010004067075626c6963a42a06062b060104012a4004c000020102010602"
+                                                    "0111430301e240300f300d06082b060104012a0100020107");
+            auto decoded = wire::decode(view(buffer));
+            QVERIFY(decoded.has_value());
+            wire::to_owned(*decoded);
+            m = std::move(*decoded);
+            buffer.fill('\xaa');
+        } // decode buffer freed; owned data must survive on its own.
         auto * trap = std::get_if<asn1::implicit<4, wire::trap_pdu>>(&m.data);
         QVERIFY(trap);
         QCOMPARE(std::to_integer<int>(trap->value.agent_addr.value.span()[0]), 192);

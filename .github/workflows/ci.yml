@@ -57,6 +57,10 @@ jobs:
       - name: Build
         run: cmake --build build
       - name: Test
+        env:
+          # System-library leak noise only (libproxy/glib via
+          # QNetworkProxyFactory); project-code leaks still fail.
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/lsan.supp
         run: ctest --test-dir build --output-on-failure -LE interop
 
   tsan:
@@ -78,14 +82,18 @@ jobs:
           -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
       - name: Build
         run: cmake --build build
-      - name: Test (unit, excluding interop)
+      - name: Test (unit; excluding interop AND robustness)
         env:
           # Both suppression sets target uninstrumented system libs only;
           # a report with any frame in qsnmp/qtcoroutine code still fails.
           TSAN_OPTIONS: suppressions=${{ github.workspace }}/tsan-combined.supp
+        # robustness excluded here: it spawns python via QProcess, and Qt's
+        # clone() trips a libtsan internal CHECK (ForkAfter, tsan_rtl.cpp:253)
+        # — TSan/fork incompatibility, not a qsnmp issue. The corpus runs
+        # fully in the gcc and asan jobs.
         run: |
           cat external/qtcoroutine/tests/tsan.supp tests/tsan.supp > tsan-combined.supp
-          ctest --test-dir build --output-on-failure -LE interop
+          ctest --test-dir build --output-on-failure -LE "interop|robustness"
 
   interop:
     runs-on: ubuntu-24.04
@@ -98,8 +106,8 @@ jobs:
       - name: Set up pysnmp venv
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install --quiet pysnmp
-          .venv/bin/python -c "import pysnmp; print('pysnmp', pysnmp.__version__)"
+          .venv/bin/pip install --quiet -r tests/interop/requirements.txt
+          .venv/bin/python -c "import pysnmp, pysnmpcrypto; print('pysnmp', pysnmp.__version__)"
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -125,5 +133,9 @@ jobs:
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      # Unlike asn1 (doctest), the QtTest suites include moc-generated
+      # sources from the build tree — clang-tidy needs them to exist.
+      - name: Build (generate moc sources)
+        run: cmake --build build
       - name: clang-tidy
         run: run-clang-tidy-20 -p build -quiet "$GITHUB_WORKSPACE/(include|tests)/.*"
