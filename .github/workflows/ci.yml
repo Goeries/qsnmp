@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Toolchain notes (see docs/compliance.md appendix B for the test layout):
+# - g++-14 is required: asn1 needs GCC >= 14.2; clang 18 with this
+#   libstdc++ loses <expected> entirely. Keep clang compile jobs out until
+#   clang >= 19 is validated against the asn1 submodule.
+# - Ubuntu 24.04 system Qt (qt6-base-dev = Qt 6.4-compatible API surface)
+#   matches the project's minimum Qt target; Core/Network/Test only, no GUI.
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format-18
+      - name: Check formatting
+        run: |
+          find include tests \( -name '*.hpp' -o -name '*.cpp' \) -print0 \
+            | xargs -0 clang-format-18 --dry-run --Werror
+
+  gcc:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build qt6-base-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=g++-14
+      - name: Build
+        run: cmake --build build
+      - name: Test (unit, excluding interop)
+        run: ctest --test-dir build --output-on-failure -LE interop
+
+  asan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build qt6-base-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=g++-14
+          -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer"
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -LE interop
+
+  interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build qt6-base-dev python3-venv
+      - name: Set up pysnmp venv
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet pysnmp
+          .venv/bin/python -c "import pysnmp; print('pysnmp', pysnmp.__version__)"
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=g++-14
+      - name: Build
+        run: cmake --build build
+      - name: Interop tests (qsnmp vs pysnmp)
+        env:
+          QSNMP_INTEROP_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        # TODO(task #7): flip --no-tests=ignore to --no-tests=error when the
+        # interop suite lands in tests/interop/ with the "interop" label.
+        run: >
+          ctest --test-dir build --output-on-failure -L interop
+          --no-tests=ignore
+
+  tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang-tidy-20 g++-14 ninja-build qt6-base-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: clang-tidy
+        run: run-clang-tidy-20 -p build -quiet "$GITHUB_WORKSPACE/(include|tests)/.*"
