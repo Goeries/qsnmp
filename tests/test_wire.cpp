@@ -32,12 +32,12 @@ wire::ip_address ip4(unsigned char a, unsigned char b, unsigned char c, unsigned
 }
 
 // Decode a whole message, failing the test on error.
-#define DECODE_OR_FAIL(msgVar, bytesQ)                                                                                \
-    auto decoded_##msgVar = wire::decode(view(bytesQ));                                                               \
-    QVERIFY2(decoded_##msgVar.has_value(),                                                                            \
-             qPrintable(QStringLiteral("decode failed: %1 at offset %2")                                              \
-                            .arg(QLatin1StringView(asn1::message(decoded_##msgVar.error().code)))                     \
-                            .arg(decoded_##msgVar.error().offset)));                                                  \
+#define DECODE_OR_FAIL(msgVar, bytesQ)                                                                                 \
+    auto decoded_##msgVar = wire::decode(view(bytesQ));                                                                \
+    QVERIFY2(decoded_##msgVar.has_value(),                                                                             \
+             qPrintable(QStringLiteral("decode failed: %1 at offset %2")                                               \
+                            .arg(QLatin1StringView(asn1::message(decoded_##msgVar.error().code)))                      \
+                            .arg(decoded_##msgVar.error().offset)));                                                   \
     wire::message & msgVar = *decoded_##msgVar
 
 } // namespace
@@ -196,36 +196,39 @@ private slots:
     // ---- round-trips ----------------------------------------------------- //
 
     void roundTripEveryValueAlternative() {
-        wire::message msg{
-            .version = wire::version_2c,
-            .community = ostr("rt"),
-            .data = asn1::implicit<2, wire::pdu>{{
-                .request_id = -2147483647 - 1, // INT32_MIN, minimal form on our side
-                .error_status = 0,
-                .error_index = 0,
-                .bindings =
-                    {
-                        {{1, 3, 1}, wire::value{asn1::null}},
-                        {{1, 3, 2}, wire::value{std::int32_t{-2147483647 - 1}}},
-                        {{1, 3, 3}, wire::value{std::int32_t{2147483647}}},
-                        {{1, 3, 4}, wire::value{ostr("")}}, // empty OCTET STRING
-                        {{1, 3, 5}, wire::value{ostr("octets")}},
-                        // multibyte arcs: 2^32 and 2^63 exercise §8.19 encoding
-                        {{1, 3, 6}, wire::value{asn1::oid{1, 3, 4294967296ULL, 9223372036854775808ULL, 1}}},
-                        {{1, 3, 7}, wire::value{ip4(0, 0, 0, 0)}},
-                        {{1, 3, 8}, wire::value{wire::counter32{0}}},
-                        {{1, 3, 9}, wire::value{wire::counter32{4294967295U}}},
-                        {{1, 3, 10}, wire::value{wire::gauge32{4294967295U}}},
-                        {{1, 3, 11}, wire::value{wire::time_ticks{0}}},
-                        {{1, 3, 12}, wire::value{wire::opaque{ostr("\x9f\x78\x04")}}},
-                        {{1, 3, 13}, wire::value{wire::counter64{0}}},
-                        {{1, 3, 14}, wire::value{wire::counter64{18446744073709551615ULL}}},
-                        {{1, 3, 15}, wire::value{wire::no_such_object{}}},
-                        {{1, 3, 16}, wire::value{wire::no_such_instance{}}},
-                        {{1, 3, 17}, wire::value{wire::end_of_mib_view{}}},
-                    },
-            }},
-        };
+        wire::message
+            msg{
+                .version = wire::version_2c,
+                .community = ostr("rt"),
+                .data =
+                    asn1::implicit<2, wire::pdu>{
+                        {
+                            .request_id = -2147483647 - 1, // INT32_MIN, minimal form on our side
+                            .error_status = 0,
+                            .error_index = 0,
+                            .bindings =
+                                {
+                                    {{1, 3, 1}, wire::value{asn1::null}},
+                                    {{1, 3, 2}, wire::value{std::int32_t{-2147483647 - 1}}},
+                                    {{1, 3, 3}, wire::value{std::int32_t{2147483647}}},
+                                    {{1, 3, 4}, wire::value{ostr("")}}, // empty OCTET STRING
+                                    {{1, 3, 5}, wire::value{ostr("octets")}},
+                                    // multibyte arcs: 2^32 and 2^63 exercise §8.19 encoding
+                                    {{1, 3, 6}, wire::value{asn1::oid{1, 3, 4294967296ULL, 9223372036854775808ULL, 1}}},
+                                    {{1, 3, 7}, wire::value{ip4(0, 0, 0, 0)}},
+                                    {{1, 3, 8}, wire::value{wire::counter32{0}}},
+                                    {{1, 3, 9}, wire::value{wire::counter32{4294967295U}}},
+                                    {{1, 3, 10}, wire::value{wire::gauge32{4294967295U}}},
+                                    {{1, 3, 11}, wire::value{wire::time_ticks{0}}},
+                                    {{1, 3, 12}, wire::value{wire::opaque{ostr("\x9f\x78\x04")}}},
+                                    {{1, 3, 13}, wire::value{wire::counter64{0}}},
+                                    {{1, 3, 14}, wire::value{wire::counter64{18446744073709551615ULL}}},
+                                    {{1, 3, 15}, wire::value{wire::no_such_object{}}},
+                                    {{1, 3, 16}, wire::value{wire::no_such_instance{}}},
+                                    {{1, 3, 17}, wire::value{wire::end_of_mib_view{}}},
+                                },
+                        }},
+            };
         auto enc = wire::encode(msg);
         QVERIFY(enc.has_value());
         DECODE_OR_FAIL(m, toQ(*enc));
@@ -255,9 +258,8 @@ private slots:
 
     void versionFieldDistinguishesV1V2c() {
         for (auto [version, expectedByte] : {std::pair{wire::version_1, '\x00'}, std::pair{wire::version_2c, '\x01'}}) {
-            wire::message msg{.version = version,
-                              .community = ostr("c"),
-                              .data = asn1::implicit<0, wire::pdu>{{.request_id = 1}}};
+            wire::message msg{
+                .version = version, .community = ostr("c"), .data = asn1::implicit<0, wire::pdu>{{.request_id = 1}}};
             auto enc = wire::encode(msg);
             QVERIFY(enc.has_value());
             // 30 LL 02 01 <version> ...
@@ -310,8 +312,8 @@ private slots:
     // ---- malformed input -------------------------------------------------- //
 
     void rejectsEveryTruncation() {
-        const auto full = QByteArray::fromHex(
-            "302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
+        const auto full =
+            QByteArray::fromHex("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
         for (qsizetype len = 0; len < full.size(); ++len) {
             auto r = wire::decode(view(full.left(len)));
             QVERIFY2(!r.has_value(), qPrintable(QStringLiteral("accepted truncation at %1").arg(len)));
@@ -319,8 +321,8 @@ private slots:
     }
 
     void rejectsTrailingData() {
-        auto bytes = QByteArray::fromHex(
-            "302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
+        auto bytes =
+            QByteArray::fromHex("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
         bytes.append('\x00');
         auto r = wire::decode(view(bytes));
         QVERIFY(!r.has_value());

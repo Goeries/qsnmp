@@ -16,14 +16,14 @@
 #include <qsnmp/transport.hpp>
 
 using namespace std::chrono_literals;
-using QtCoroutine::QTask;
-using QtCoroutine::waitFor;
 using qsnmp::Endpoint;
 using qsnmp::QSnmpDatagramListener;
 using qsnmp::QSnmpRetryPolicy;
 using qsnmp::QSnmpTransport;
 using qsnmp::QSnmpTransportError;
 using qsnmp::TransportErrorKind;
+using QtCoroutine::QTask;
+using QtCoroutine::waitFor;
 
 namespace {
 
@@ -138,6 +138,26 @@ private slots:
         listener.setDatagramHandler([&seen](const QNetworkDatagram & d) { seen.append(d.data()); });
         QCOMPARE(seen.size(), 1); // flushed synchronously on attach
         QCOMPARE(seen[0], QByteArray("early"));
+    }
+
+    void listenerBufferLimitDropsOldest() {
+        QSnmpDatagramListener listener;
+        QVERIFY(listener.bind(QHostAddress::LocalHost).has_value());
+        listener.setBufferLimit(3);
+        QCOMPARE(listener.bufferLimit(), 3);
+
+        QUdpSocket sender;
+        for (int i = 0; i < 5; ++i)
+            sender.writeDatagram("cap" + QByteArray::number(i), QHostAddress::LocalHost, listener.localPort());
+
+        // 5 arrived, cap 3: the two oldest are dropped, the rest in order.
+        QTRY_COMPARE(listener.buffered(), 3);
+        QCOMPARE(listener.droppedDatagrams(), quint64(2));
+        for (int i = 2; i < 5; ++i) {
+            auto d = waitFor(listener.next());
+            QVERIFY(d.has_value());
+            QCOMPARE(d->data(), "cap" + QByteArray::number(i));
+        }
     }
 
     void listenerNextCancellable() {

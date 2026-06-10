@@ -12,4 +12,5 @@ endfunction()
 
 qsnmp_add_test(test_scaffold)
 qsnmp_add_test(test_wire)
+qsnmp_add_test(test_message)
 qsnmp_add_test(test_transport)

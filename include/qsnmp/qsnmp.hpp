@@ -3,7 +3,12 @@
 // Umbrella header. Include this to get the whole public API.
 #pragma once
 
-#include <qsnmp/transport.hpp>
+#include <qsnmp/error.hpp>     // IWYU pragma: export
+#include <qsnmp/message.hpp>   // IWYU pragma: export
+#include <qsnmp/oid.hpp>       // IWYU pragma: export
+#include <qsnmp/transport.hpp> // IWYU pragma: export
+#include <qsnmp/value.hpp>     // IWYU pragma: export
+#include <qsnmp/wire.hpp>      // IWYU pragma: export
 
 namespace qsnmp {
 

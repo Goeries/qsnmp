@@ -85,8 +85,21 @@ struct Endpoint {
 //    datagram, on the owning thread. Used by QSnmpTransport.
 //  - pull: co_await next(st). Datagrams arriving while the consumer is
 //    busy (not suspended) are buffered in an internal FIFO, so none are
-//    lost. Single pull-consumer per listener. Used by the agent engine
-//    and the trap receiver.
+//    lost. Each datagram is delivered to exactly one next() call; with
+//    several concurrent next() awaiters delivery order among them is
+//    unspecified — intended use is a single pull-consumer per listener.
+//    Used by the agent engine and the trap receiver.
+//
+// The FIFO is unbounded by default. Sockets exposed to untrusted traffic
+// (an agent on port 161) should call setBufferLimit(): on overflow the
+// OLDEST datagram is dropped (a stale request has typically already been
+// retransmitted or abandoned by its manager) and droppedDatagrams() is
+// incremented — the moral equivalent of snmpSilentDrops.
+//
+// Dual-stack note: bound to QHostAddress::Any (or AnyIPv6), IPv4 peers
+// appear with IPv4-mapped IPv6 sender addresses (::ffff:192.0.2.1). The
+// listener does NOT normalize; consumers doing address comparisons should
+// use QHostAddress::isEqual() (tolerant by default) or bind to AnyIPv4.
 class QSnmpDatagramListener {
 public:
     QSnmpDatagramListener() {
@@ -180,6 +193,22 @@ public:
         return m_fifo.size();
     }
 
+    // Caps the pull-mode FIFO at `maxDatagrams` (0 = unbounded, the
+    // default). On overflow the oldest buffered datagram is dropped and
+    // droppedDatagrams() incremented. A lowered limit takes effect on the
+    // next arrival; already-buffered datagrams are not discarded.
+    void setBufferLimit(qsizetype maxDatagrams) {
+        m_bufferLimit = std::max<qsizetype>(0, maxDatagrams);
+    }
+
+    qsizetype bufferLimit() const {
+        return m_bufferLimit;
+    }
+
+    quint64 droppedDatagrams() const {
+        return m_dropped;
+    }
+
     // Escape hatch for socket-level tuning (receive buffer size, multicast
     // membership, TTL...). Do not read datagrams from it directly.
     QUdpSocket & socket() {
@@ -192,15 +221,22 @@ private:
             QNetworkDatagram d = m_socket.receiveDatagram();
             if (!d.isValid())
                 break;
-            if (m_handler)
+            if (m_handler) {
                 m_handler(d);
-            else
+            } else {
                 m_fifo.enqueue(std::move(d));
+                while (m_bufferLimit > 0 && m_fifo.size() > m_bufferLimit) {
+                    m_fifo.dequeue(); // drop-oldest
+                    ++m_dropped;
+                }
+            }
         }
     }
 
     QUdpSocket m_socket;
     QQueue<QNetworkDatagram> m_fifo;
+    qsizetype m_bufferLimit = 0; // 0 = unbounded
+    quint64 m_dropped = 0;
     std::function<void(const QNetworkDatagram &)> m_handler;
     std::function<void(QAbstractSocket::SocketError, const QString &)> m_errorHandler;
 };
@@ -240,16 +276,19 @@ struct QSnmpTransportStats {
     quint64 droppedWrongSource = 0; // correct id but unexpected source endpoint
 };
 
-// Correlates responses to in-flight requests by request-id. Codec-agnostic:
-// construct it with a peek function that extracts the request-id from raw
-// message bytes (the SNMP message layer provides a cheap shallow parse).
-// The peek must return nullopt — and never throw — for anything it cannot
-// parse (garbage, v1 Trap-PDUs, truncated datagrams).
+// Correlates responses to in-flight requests by a correlation id.
+// Codec-agnostic: construct it with a peek function that extracts the id
+// from raw message bytes (the SNMP message layer provides a cheap shallow
+// parse). The transport assumes nothing about what the id means — for
+// v1/v2c it is the PDU request-id; an SNMPv3 transport supplies a peek
+// that reads msgID from the message header instead. The peek must return
+// nullopt — and never throw — for anything it cannot parse (garbage,
+// v1 Trap-PDUs, truncated datagrams).
 class QSnmpTransport {
 public:
-    using RequestIdPeek = std::function<std::optional<qint32>(QByteArrayView)>;
+    using CorrelationIdPeek = std::function<std::optional<qint32>(QByteArrayView)>;
 
-    explicit QSnmpTransport(RequestIdPeek peek)
+    explicit QSnmpTransport(CorrelationIdPeek peek)
         : m_peek(std::move(peek)),
           m_lastId(QRandomGenerator::global()->bounded(1, std::numeric_limits<qint32>::max())) {
         m_listener.setDatagramHandler([this](const QNetworkDatagram & d) { dispatch(d); });
@@ -278,8 +317,9 @@ public:
         m_listener.close();
     }
 
-    // Request-ids start at a random positive value and increment, skipping
-    // ids still in flight; always in [1, INT32_MAX].
+    // Allocates a correlation id (the request-id for v1/v2c sessions, the
+    // msgID for v3): starts at a random positive value and increments,
+    // skipping ids still in flight; always in [1, INT32_MAX].
     qint32 allocateRequestId() {
         do {
             m_lastId = (m_lastId >= std::numeric_limits<qint32>::max()) ? 1 : m_lastId + 1;
@@ -300,23 +340,32 @@ public:
     //    promptly; a response that already arrived still wins),
     //  - NetworkError / MessageTooLarge / NotOpen / DuplicateRequestId.
     //
-    // `requestId` must match the id encoded inside `payload` — the session
-    // layer obtains it from allocateRequestId(), encodes, then calls this.
-    QtCoroutine::QTask<std::expected<QByteArray, QSnmpTransportError>>
-    sendRequest(QByteArray payload, Endpoint to, qint32 requestId, QSnmpRetryPolicy policy = {},
-                std::stop_token st = {}) {
+    // `requestId` must match the id the peek will extract from the
+    // response — the session layer obtains it from allocateRequestId(),
+    // encodes it into `payload`, then calls this. Retransmissions resend
+    // the identical payload, so all attempts share one id and a late
+    // response to an earlier attempt satisfies the request (the pending
+    // entry lives across attempts). RFC 3416 §4.1 permits either id-reuse
+    // or a fresh id per retransmission; qsnmp reuses, trading per-attempt
+    // RTT measurement for late-response tolerance [compliance CC-3].
+    QtCoroutine::QTask<std::expected<QByteArray, QSnmpTransportError>> sendRequest(QByteArray payload, Endpoint to,
+                                                                                   qint32 requestId,
+                                                                                   QSnmpRetryPolicy policy = {},
+                                                                                   std::stop_token st = {}) {
         if (!m_listener.isBound())
-            co_return std::unexpected(QSnmpTransportError{
-                TransportErrorKind::NotOpen, QStringLiteral("transport is not open"), 0});
+            co_return std::unexpected(
+                QSnmpTransportError{TransportErrorKind::NotOpen, QStringLiteral("transport is not open"), 0});
         if (payload.size() > maxDatagramSize)
-            co_return std::unexpected(QSnmpTransportError{
-                TransportErrorKind::MessageTooLarge,
-                QStringLiteral("payload of %1 bytes exceeds the %2-byte UDP limit").arg(payload.size()).arg(maxDatagramSize),
-                0});
+            co_return std::unexpected(
+                QSnmpTransportError{TransportErrorKind::MessageTooLarge,
+                                    QStringLiteral("payload of %1 bytes exceeds the %2-byte UDP limit")
+                                        .arg(payload.size())
+                                        .arg(maxDatagramSize),
+                                    0});
         if (m_pending.contains(requestId))
-            co_return std::unexpected(QSnmpTransportError{
-                TransportErrorKind::DuplicateRequestId,
-                QStringLiteral("request-id %1 is already in flight").arg(requestId), 0});
+            co_return std::unexpected(
+                QSnmpTransportError{TransportErrorKind::DuplicateRequestId,
+                                    QStringLiteral("request-id %1 is already in flight").arg(requestId), 0});
 
         Pending entry(to);
         m_pending.insert(requestId, &entry);
@@ -330,8 +379,7 @@ public:
                 ++m_stats.sendFailures;
                 co_return std::unexpected(QSnmpTransportError{
                     TransportErrorKind::NetworkError,
-                    QStringLiteral("send to %1 failed: %2").arg(to.toString(), m_listener.errorString()),
-                    attempt + 1});
+                    QStringLiteral("send to %1 failed: %2").arg(to.toString(), m_listener.errorString()), attempt + 1});
             }
             ++m_stats.sent;
             if (attempt > 0)
@@ -350,11 +398,11 @@ public:
                 if (!woke && !entry.response) {
                     if (woke.error().wasTimedOut())
                         continue; // next attempt
-                    co_return std::unexpected(QSnmpTransportError{
-                        TransportErrorKind::Cancelled,
-                        QString::fromUtf8(woke.error().message().data(),
-                                          static_cast<qsizetype>(woke.error().message().size())),
-                        attempt + 1});
+                    co_return std::unexpected(
+                        QSnmpTransportError{TransportErrorKind::Cancelled,
+                                            QString::fromUtf8(woke.error().message().data(),
+                                                              static_cast<qsizetype>(woke.error().message().size())),
+                                            attempt + 1});
                 }
             }
             if (entry.response)
@@ -427,7 +475,7 @@ private:
     }
 
     QSnmpDatagramListener m_listener;
-    RequestIdPeek m_peek;
+    CorrelationIdPeek m_peek;
     QHash<qint32, Pending *> m_pending;
     QSnmpTransportStats m_stats;
     qint32 m_lastId = 0;

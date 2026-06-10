@@ -1,0 +1,465 @@
+// Tests for the public message layer: Oid, Value, Pdu/TrapPduV1, Message.
+//
+// The wire KATs are re-checked here through the Qt-facing API to prove the
+// two layers agree byte-for-byte; ownership tests prove the public API never
+// references the datagram buffer after decode() returns.
+#include <QtTest/QtTest>
+
+#include <qsnmp/message.hpp>
+
+using namespace qsnmp;
+
+namespace {
+
+QByteArray hexToBytes(const char * hex) {
+    return QByteArray::fromHex(hex);
+}
+
+Message decodeOrFail(const QByteArray & datagram) {
+    auto m = Message::decode(datagram);
+    if (!m)
+        qFatal("decode failed: %s", qPrintable(m.error().text()));
+    return std::move(*m);
+}
+
+} // namespace
+
+Q_DECLARE_METATYPE(qsnmp::Message)
+
+class TestMessage : public QObject {
+    Q_OBJECT
+
+private slots:
+    // ---- Oid -------------------------------------------------------------- //
+
+    void oidParseAndFormat() {
+        const auto oid = Oid::fromString("1.3.6.1.2.1.1.1.0");
+        QVERIFY(oid.has_value());
+        QCOMPARE(oid->toString(), QStringLiteral("1.3.6.1.2.1.1.1.0"));
+        QCOMPARE(oid->size(), 9);
+        QCOMPARE((*oid)[8], quint64{0});
+        QVERIFY(oid->isValid());
+
+        // QString overload
+        QCOMPARE(Oid::fromString(QStringLiteral("1.3"))->toString(), QStringLiteral("1.3"));
+
+        // Single arc parses (usable as subtree prefix) but is not X.660-valid.
+        QVERIFY(Oid::fromString("1").has_value());
+        QVERIFY(!Oid::fromString("1")->isValid());
+
+        // 64-bit arc boundary: max fits, one more digit overflows.
+        QVERIFY(Oid::fromString("1.3.18446744073709551615").has_value());
+        QVERIFY(!Oid::fromString("1.3.18446744073709551616").has_value());
+
+        for (const char * bad : {"", ".", "1.", ".1", "1..3", "1.3.a", "1,3", " 1.3"})
+            QVERIFY2(!Oid::fromString(bad).has_value(), bad);
+    }
+
+    void oidOrderingIsLexicographic() {
+        // RFC 3416 §4.2.2.1 MIB order: shorter prefix sorts before its children.
+        const Oid a{1, 3, 6, 1};
+        const Oid b{1, 3, 6, 1, 0};
+        const Oid c{1, 3, 6, 2};
+        QVERIFY(a < b);
+        QVERIFY(b < c);
+        QVERIFY(a < c);
+        QVERIFY(Oid{} < a);
+        // Large arcs do not wrap into negative comparisons.
+        QVERIFY((Oid{1, 3, 4294967296ULL}) < (Oid{1, 3, 9223372036854775808ULL}));
+    }
+
+    void oidPrefixAndTreeOps() {
+        const Oid sysDescr{1, 3, 6, 1, 2, 1, 1, 1, 0};
+        const Oid system{1, 3, 6, 1, 2, 1, 1};
+        QVERIFY(sysDescr.startsWith(system));
+        QVERIFY(sysDescr.startsWith(sysDescr));
+        QVERIFY(!system.startsWith(sysDescr));
+        QVERIFY(sysDescr.startsWith(Oid{})); // empty prefix matches everything
+        QVERIFY(!sysDescr.startsWith(Oid{1, 4}));
+
+        QCOMPARE(system.appended(1).appended(0), sysDescr.parent().appended(0));
+        QCOMPARE(sysDescr.parent(), Oid({1, 3, 6, 1, 2, 1, 1, 1}));
+
+        QCOMPARE(qHash(sysDescr), qHash(Oid{1, 3, 6, 1, 2, 1, 1, 1, 0}));
+    }
+
+    // ---- Value ------------------------------------------------------------- //
+
+    void valueTypesAndAccessors() {
+        QCOMPARE(Value().type(), Value::Type::Null);
+        QVERIFY(Value().isNull());
+
+        const auto i = Value::integer(-42);
+        QCOMPARE(i.integer().value(), -42);
+        QVERIFY(!i.counter32().has_value()); // type-checked access
+        QVERIFY(!i.isException());
+
+        QCOMPARE(Value::counter64(18446744073709551615ULL).counter64().value(), 18446744073709551615ULL);
+        QCOMPARE(Value::octetString(QStringLiteral("hi")).octetString().value(), QByteArray("hi"));
+        QCOMPARE(Value::oid(Oid{1, 3, 6}).oid()->toString(), QStringLiteral("1.3.6"));
+        QCOMPARE(Value::ipAddress(QHostAddress(QStringLiteral("192.0.2.1"))).ipAddress()->toString(),
+                 QStringLiteral("192.0.2.1"));
+        QCOMPARE(Value::unsigned32(7).type(), Value::Type::Gauge32); // shared tag
+        QVERIFY(Value::noSuchObject().isException());
+        QVERIFY(Value::endOfMibView().isException());
+
+        // Distinct types with identical payloads are not equal.
+        QVERIFY(Value::counter32(1) != Value::gauge32(1));
+        QVERIFY(Value::octetString(QByteArray("x")) != Value::opaque(QByteArray("x")));
+        QCOMPARE(Value::timeTicks(5), Value::timeTicks(5));
+    }
+
+    void valueToString() {
+        QCOMPARE(Value().toString(), QStringLiteral("null"));
+        QCOMPARE(Value::integer(-7).toString(), QStringLiteral("-7"));
+        QCOMPARE(Value::octetString(QStringLiteral("eth0")).toString(), QStringLiteral("eth0"));
+        QCOMPARE(Value::octetString(QByteArray("\x01\x02", 2)).toString(), QStringLiteral("0x0102"));
+        QCOMPARE(Value::opaque(QByteArray("\x9f\x78", 2)).toString(), QStringLiteral("0x9f78"));
+        QCOMPARE(Value::noSuchInstance().toString(), QStringLiteral("noSuchInstance"));
+    }
+
+    // ---- Message round-trips against the wire KATs ---------------------------- //
+
+    void encodeMatchesKnownAnswer() {
+        Message msg;
+        msg.version = Version::V2c;
+        msg.community = "public";
+        msg.pdu = Pdu{.type = PduType::GetRequest,
+                      .requestId = 0x1234,
+                      .varbinds = {VarBind{*Oid::fromString("1.3.6.1.2.1.1.1.0"), Value()}}};
+        auto encoded = msg.encode();
+        QVERIFY2(encoded.has_value(), qPrintable(encoded ? QString() : encoded.error().text()));
+        QCOMPARE(encoded->toHex(),
+                 QByteArray("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500"));
+    }
+
+    void decodeV1Trap() {
+        const auto m = decodeOrFail(hexToBytes("303702010004067075626c6963a42a06062b060104012a4004c0000201020106"
+                                               "020111430301e240300f300d06082b060104012a0100020107"));
+        QCOMPARE(m.version, Version::V1);
+        QCOMPARE(m.community, QByteArray("public"));
+        QCOMPARE(m.pduType(), PduType::TrapV1);
+        QVERIFY(!m.requestId().has_value());
+        const auto & trap = std::get<TrapPduV1>(m.pdu);
+        QCOMPARE(trap.enterprise.toString(), QStringLiteral("1.3.6.1.4.1.42"));
+        QCOMPARE(trap.agentAddr, QHostAddress(QStringLiteral("192.0.2.1")));
+        QCOMPARE(trap.genericTrap, GenericTrap::EnterpriseSpecific);
+        QCOMPARE(trap.specificTrap, 17);
+        QCOMPARE(trap.timeStamp, 123456U);
+        QCOMPARE(trap.varbinds.size(), 1);
+        QCOMPARE(trap.varbinds[0].value, Value::integer(7));
+        QVERIFY(!m.validate().has_value()); // semantically compliant
+
+        // Round back to identical bytes.
+        auto encoded = m.encode();
+        QVERIFY(encoded.has_value());
+        QCOMPARE(*encoded, hexToBytes("303702010004067075626c6963a42a06062b060104012a4004c0000201020106"
+                                      "020111430301e240300f300d06082b060104012a0100020107"));
+    }
+
+    void decodeGetBulk() {
+        const auto m = decodeOrFail(hexToBytes("303602010104067075626c6963a52902040765432102010102010a301b300c06"
+                                               "082b060102010101000500300b06072b0601020102020500"));
+        QCOMPARE(m.pduType(), PduType::GetBulkRequest);
+        QCOMPARE(m.requestId().value(), 0x07654321);
+        const auto & pdu = std::get<Pdu>(m.pdu);
+        QCOMPARE(pdu.nonRepeaters, 1);
+        QCOMPARE(pdu.maxRepetitions, 10);
+        QCOMPARE(pdu.varbinds.size(), 2);
+        auto encoded = m.encode();
+        QVERIFY(encoded.has_value());
+        QCOMPARE(encoded->toHex(), QByteArray("303602010104067075626c6963a52902040765432102010102010a301b300c06"
+                                              "082b060102010101000500300b06072b0601020102020500"));
+    }
+
+    void decodeAllApplicationTypes() {
+        const auto m = decodeOrFail(hexToBytes(
+            "3081ae02010104067075626c6963a281a0020163020100020100308194300f06082b06010201010300430301e2403013060a2b"
+            "060102010202010a01410500ffffffff3012060a2b06010201020201050142043b9aca003012060a2b06010201041401010140"
+            "04c0a80101301306082b060104012a020044079f780442280000301706082b06010201010100040b4c696e75782071736e6d70"
+            "301606082b06010201010200060a2b06010401bf0803020a"));
+        const auto & vbs = std::get<Pdu>(m.pdu).varbinds;
+        QCOMPARE(vbs.size(), 7);
+        QCOMPARE(vbs[0].value, Value::timeTicks(123456));
+        QCOMPARE(vbs[1].value, Value::counter32(4294967295U));
+        QCOMPARE(vbs[2].value, Value::gauge32(1000000000));
+        QCOMPARE(vbs[3].value, Value::ipAddress(QHostAddress(QStringLiteral("192.168.1.1"))));
+        QCOMPARE(vbs[4].value.type(), Value::Type::Opaque);
+        QCOMPARE(vbs[5].value, Value::octetString(QStringLiteral("Linux qsnmp")));
+        QCOMPARE(vbs[6].value, Value::oid(*Oid::fromString("1.3.6.1.4.1.8072.3.2.10")));
+        QCOMPARE(vbs[5].oid, (Oid{1, 3, 6, 1, 2, 1, 1, 1, 0}));
+    }
+
+    void publicApiOwnsItsData() {
+        // The deep-copy boundary promise: decode(), then free the buffer.
+        QByteArray buffer = hexToBytes("304f02010104067075626c6963a242020212340201000201003036301806"
+                                       "0b2b060102011f0101010601460900ffffffffffffffff300c06082b0601"
+                                       "02010109008000300c06082b060102010108008200");
+        auto m = Message::decode(buffer);
+        QVERIFY(m.has_value());
+        buffer.fill('\xaa');
+        buffer.clear();
+        buffer.squeeze(); // actually release the allocation
+
+        QCOMPARE(m->community, QByteArray("public"));
+        const auto & vbs = std::get<Pdu>(m->pdu).varbinds;
+        QCOMPARE(vbs[0].value.counter64().value(), 18446744073709551615ULL);
+        QCOMPARE(vbs[1].value.type(), Value::Type::NoSuchObject);
+        QCOMPARE(vbs[2].value.type(), Value::Type::EndOfMibView);
+        QCOMPARE(vbs[0].oid.toString(), QStringLiteral("1.3.6.1.2.1.31.1.1.1.6.1"));
+    }
+
+    void fullRoundTripThroughPublicApi() {
+        Message msg;
+        msg.version = Version::V2c;
+        msg.community = "round";
+        msg.pdu = Pdu{.type = PduType::Response,
+                      .requestId = -123456,
+                      .errorStatus = ErrorStatus::NoError,
+                      .varbinds = {
+                          VarBind{{1, 3, 6, 1, 1}, Value::counter64(1)},
+                          VarBind{{1, 3, 6, 1, 2}, Value::ipAddress(QHostAddress(QStringLiteral("10.0.0.1")))},
+                          VarBind{{1, 3, 6, 1, 3}, Value::opaque(QByteArray("\x9f\x78\x04\x42\x28\x00\x00", 7))},
+                          VarBind{{1, 3, 6, 1, 4}, Value::noSuchInstance()},
+                          VarBind{{1, 3, 6, 1, 5}, Value::integer(-2147483647 - 1)},
+                      }};
+        auto encoded = msg.encode();
+        QVERIFY2(encoded.has_value(), qPrintable(encoded ? QString() : encoded.error().text()));
+        const auto decoded = decodeOrFail(*encoded);
+        QCOMPARE(decoded, msg); // full structural equality
+    }
+
+    void trapV1RoundTripThroughPublicApi() {
+        Message msg;
+        msg.version = Version::V1;
+        msg.community = "trap";
+        msg.pdu = TrapPduV1{.enterprise = {1, 3, 6, 1, 4, 1, 42},
+                            .agentAddr = QHostAddress(QStringLiteral("198.51.100.7")),
+                            .genericTrap = GenericTrap::LinkDown,
+                            .specificTrap = 0,
+                            .timeStamp = 4294967295U,
+                            .varbinds = {VarBind{{1, 3, 6, 1, 2, 1, 2, 2, 1, 1, 3}, Value::integer(3)}}};
+        auto encoded = msg.encode();
+        QVERIFY2(encoded.has_value(), qPrintable(encoded ? QString() : encoded.error().text()));
+        QCOMPARE(decodeOrFail(*encoded), msg);
+    }
+
+    // ---- validation ------------------------------------------------------------ //
+
+    void validateRejectsVersionMismatches_data() {
+        QTest::addColumn<Message>("message");
+        {
+            Message m; // Counter64 in v1
+            m.version = Version::V1;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::Response, .varbinds = {VarBind{{1, 3, 6}, Value::counter64(1)}}};
+            QTest::newRow("counter64 in v1") << m;
+        }
+        {
+            Message m; // exception value in v1
+            m.version = Version::V1;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::Response, .varbinds = {VarBind{{1, 3, 6}, Value::noSuchObject()}}};
+            QTest::newRow("exception in v1") << m;
+        }
+        {
+            Message m; // exception outside a Response
+            m.version = Version::V2c;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::SetRequest, .varbinds = {VarBind{{1, 3, 6}, Value::endOfMibView()}}};
+            QTest::newRow("exception in SetRequest") << m;
+        }
+        {
+            Message m; // GetBulk needs v2c
+            m.version = Version::V1;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::GetBulkRequest};
+            QTest::newRow("getbulk in v1") << m;
+        }
+        {
+            Message m; // v2c error-status in a v1 message
+            m.version = Version::V1;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::Response, .errorStatus = ErrorStatus::NotWritable};
+            QTest::newRow("v2c error-status in v1") << m;
+        }
+        {
+            Message m; // v1 trap inside a v2c message
+            m.version = Version::V2c;
+            m.community = "c";
+            m.pdu =
+                TrapPduV1{.enterprise = {1, 3, 6, 1, 4, 1, 42}, .agentAddr = QHostAddress(QStringLiteral("192.0.2.1"))};
+            QTest::newRow("v1 trap in v2c") << m;
+        }
+        {
+            Message m; // error-index beyond varbind count
+            m.version = Version::V2c;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::Response,
+                        .errorStatus = ErrorStatus::WrongType,
+                        .errorIndex = 2,
+                        .varbinds = {VarBind{{1, 3, 6}, Value()}}};
+            QTest::newRow("error-index out of range") << m;
+        }
+        {
+            Message m; // negative max-repetitions
+            m.version = Version::V2c;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::GetBulkRequest, .maxRepetitions = -1};
+            QTest::newRow("negative max-repetitions") << m;
+        }
+        {
+            Message m; // IPv6 in an IpAddress value
+            m.version = Version::V2c;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::Response,
+                        .varbinds = {VarBind{{1, 3, 6}, Value::ipAddress(QHostAddress(QStringLiteral("::1")))}}};
+            QTest::newRow("ipv6 IpAddress") << m;
+        }
+        {
+            Message m; // trap generic-trap out of range
+            m.version = Version::V1;
+            m.community = "c";
+            m.pdu = TrapPduV1{.enterprise = {1, 3, 6, 1, 4, 1, 42},
+                              .agentAddr = QHostAddress(QStringLiteral("192.0.2.1")),
+                              .genericTrap = static_cast<GenericTrap>(7)};
+            QTest::newRow("generic-trap 7") << m;
+        }
+        {
+            Message m; // invalid OID (single arc)
+            m.version = Version::V2c;
+            m.community = "c";
+            m.pdu = Pdu{.type = PduType::GetRequest, .varbinds = {VarBind{Oid{1}, Value()}}};
+            QTest::newRow("invalid varbind OID") << m;
+        }
+    }
+
+    void validateRejectsVersionMismatches() {
+        QFETCH(Message, message);
+        QVERIFY(message.validate().has_value());
+        auto encoded = message.encode(); // encode() always validates
+        QVERIFY(!encoded.has_value());
+        QCOMPARE(encoded.error().kind(), Error::Kind::Semantic);
+    }
+
+    void decodeIsLenientAboutSemantics() {
+        // Counter64 inside a v1 message: BER-valid, semantically wrong.
+        // decode() accepts it; validate() reports the problem.
+        Message sloppy;
+        sloppy.version = Version::V2c;
+        sloppy.community = "c";
+        sloppy.pdu = Pdu{.type = PduType::Response, .varbinds = {VarBind{{1, 3, 6}, Value::counter64(9)}}};
+        auto bytes = sloppy.encode();
+        QVERIFY(bytes.has_value());
+        (*bytes)[4] = '\x00'; // flip version octet to v1
+
+        auto decoded = Message::decode(*bytes);
+        QVERIFY(decoded.has_value());
+        QCOMPARE(decoded->version, Version::V1);
+        QVERIFY(decoded->validate().has_value()); // flagged, not refused
+    }
+
+    void decodeRejectsUnsupportedVersion() {
+        // version 3 has a different message structure; this layer refuses it.
+        Message m;
+        m.version = Version::V2c;
+        m.community = "c";
+        m.pdu = Pdu{};
+        auto bytes = m.encode();
+        QVERIFY(bytes.has_value());
+        (*bytes)[4] = '\x03';
+        auto decoded = Message::decode(*bytes);
+        QVERIFY(!decoded.has_value());
+        QCOMPARE(decoded.error().kind(), Error::Kind::Semantic);
+        QVERIFY(decoded.error().text().contains(QStringLiteral("version")));
+    }
+
+    void decodeRejectsFiveOctetIpAddress() {
+        // RFC 2578 §7.1.5: IpAddress is exactly 4 octets. 40 05 here.
+        // 30 24 02 01 01 04 01 63 a0 1c 02 01 01 02 01 00 02 01 00
+        // 30 11 30 0f 06 06 2b 06 01 02 01 01 40 05 0a 00 00 01 02
+        auto decoded = Message::decode(
+            hexToBytes("3024020101040163a01c020101020100020100301130 0f06062b0601020101 40050a00000102"));
+        QVERIFY(!decoded.has_value());
+        QCOMPARE(decoded.error().kind(), Error::Kind::Semantic);
+        QVERIFY(decoded.error().text().contains(QStringLiteral("4 octets")));
+    }
+
+    void decodeReportsBerErrors() {
+        auto decoded = Message::decode(hexToBytes("3005020101")); // truncated
+        QVERIFY(!decoded.has_value());
+        QCOMPARE(decoded.error().kind(), Error::Kind::Ber);
+        QVERIFY(decoded.error().offset() >= 0);
+        QVERIFY(!decoded.error().text().isEmpty());
+    }
+
+    // ---- peekRequestId (transport correlation fast path) ------------------------ //
+
+    void peekRequestIdMatchesFullDecode() {
+        const QByteArray vectors[] = {
+            // GetRequest 0x1234, GetBulk 0x07654321, Response 0x1234, v1 Get -123456
+            hexToBytes("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500"),
+            hexToBytes("303602010104067075626c6963a52902040765432102010102010a301b300c06"
+                       "082b060102010101000500300b06072b0601020102020500"),
+            hexToBytes("304f02010104067075626c6963a2420202123402010002010030363018060b2b060102011f0101010601"
+                       "460900ffffffffffffffff300c06082b060102010109008000300c06082b060102010108008200"),
+            hexToBytes("3032020100040770726976617465a0240203fe1dc00201000201003017301506"
+                       "0d2b06010201041401010a00000140040a000001"),
+        };
+        for (const auto & bytes : vectors) {
+            const auto peeked = peekRequestId(bytes);
+            const auto decoded = Message::decode(bytes);
+            QVERIFY(peeked.has_value());
+            QVERIFY(decoded.has_value());
+            QCOMPARE(*peeked, decoded->requestId().value());
+        }
+    }
+
+    void peekRequestIdReturnsNulloptForV1Trap() {
+        QCOMPARE(peekRequestId(hexToBytes("303702010004067075626c6963a42a06062b060104012a4004c0000201020106"
+                                          "020111430301e240300f300d06082b060104012a0100020107")),
+                 std::nullopt);
+    }
+
+    void peekRequestIdNeverChokesOnGarbage() {
+        const auto valid =
+            hexToBytes("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
+        // Every truncation makes some TLV header or length run past the end.
+        for (qsizetype len = 0; len < valid.size(); ++len)
+            QCOMPARE(peekRequestId(valid.left(len)), std::nullopt);
+
+        QCOMPARE(peekRequestId(QByteArray()), std::nullopt);
+        QCOMPARE(peekRequestId(hexToBytes("0500")), std::nullopt);            // not a SEQUENCE
+        QCOMPARE(peekRequestId(hexToBytes("30050201010401")), std::nullopt); // truncated community
+        // SNMPv3 framing: msgGlobalData SEQUENCE where v1/v2c put the community.
+        QCOMPARE(peekRequestId(hexToBytes("300e0201033009020100020100020103")), std::nullopt);
+        // Unknown PDU tag [9].
+        QCOMPARE(peekRequestId(
+                     hexToBytes("302702010104067075626c6963a91a02021234020100020100300e300c06082b060102010101000500")),
+                 std::nullopt);
+        // request-id is an OCTET STRING, not an INTEGER.
+        QCOMPARE(peekRequestId(
+                     hexToBytes("302702010104067075626c6963a01a04021234020100020100300e300c06082b060102010101000500")),
+                 std::nullopt);
+        // 256 bytes of noise.
+        QByteArray noise(256, '\xa5');
+        QCOMPARE(peekRequestId(noise), std::nullopt);
+    }
+
+    void peekRequestIdToleratesSloppySenders() {
+        // pyasn1-style non-minimal INT32_MIN (5 octets) — the full decode
+        // rejects this datagram, but the peek still correlates it.
+        const auto sloppy = hexToBytes("3034020100040770726976617465a0260205ff8000000002010002010030173015"
+                                       "060d2b06010201041401010a00000140040a000001");
+        QCOMPARE(peekRequestId(sloppy).value(), qint32(-2147483648));
+        QVERIFY(!Message::decode(sloppy).has_value());
+
+        // A request-id wider than 32 bits is no id at all.
+        const auto wide = hexToBytes("302c02010104067075626c6963a01f0207012345678901230201000201003"
+                                     "00e300c06082b060102010101000500");
+        QCOMPARE(peekRequestId(wide), std::nullopt);
+    }
+};
+
+QTEST_GUILESS_MAIN(TestMessage)
+#include "test_message.moc"
