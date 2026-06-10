@@ -3,6 +3,8 @@
 // Umbrella header. Include this to get the whole public API.
 #pragma once
 
+#include <qsnmp/transport.hpp>
+
 namespace qsnmp {
 
 inline constexpr int version_major = 0;

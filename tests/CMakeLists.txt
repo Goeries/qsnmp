@@ -11,3 +11,5 @@ function(qsnmp_add_test name)
 endfunction()
 
 qsnmp_add_test(test_scaffold)
+qsnmp_add_test(test_wire)
+qsnmp_add_test(test_transport)
