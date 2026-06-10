@@ -184,7 +184,7 @@ private slots:
         };
         QList<Held> held;
         FakeResponder responder([&held](QUdpSocket & s, const QNetworkDatagram & d) {
-            held.append({d.senderAddress(), d.senderPort(), d.data()});
+            held.append({d.senderAddress(), quint16(d.senderPort()), d.data()});
             if (held.size() == 3) {
                 for (qsizetype i = held.size() - 1; i >= 0; --i)
                     s.writeDatagram(held[i].data + "/RESP", held[i].addr, held[i].port);
