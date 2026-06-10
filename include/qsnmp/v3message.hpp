@@ -185,9 +185,8 @@ inline std::expected<QByteArray, Error> V3Message::encode() const {
 }
 
 inline std::expected<V3Message, Error> V3Message::decode(QByteArrayView datagram) {
-    // RFC 3417 §8(1) applies to v3 wrappers too: definite-length BER only.
-    if (detail::hasIndefiniteLength(asn1::buffer_view(datagram)))
-        return std::unexpected(detail::indefiniteLengthError());
+    // Receive-side liberality (DEV-2) applies to v3 wrappers too: BER
+    // sender's options are accepted on receive, never emitted.
     auto wm = wire::decode_v3(asn1::buffer_view(datagram));
     if (!wm)
         return std::unexpected(Error::ber(wm.error()));
@@ -219,10 +218,6 @@ inline std::expected<V3Message, Error> V3Message::decode(QByteArrayView datagram
     // parsed when the model says USM; other models keep an empty struct
     // (their parameters are opaque to this layer).
     if (out.securityModel == 3) {
-        // The USM document is its own BER inside a primitive OCTET STRING —
-        // the outer scan cannot see into it, so it gets its own §8 check.
-        if (detail::hasIndefiniteLength(wm->msg_security_parameters.span()))
-            return std::unexpected(detail::indefiniteLengthError());
         auto usm = wire::decode_usm(wm->msg_security_parameters.span());
         if (!usm)
             return std::unexpected(Error::ber(usm.error()));

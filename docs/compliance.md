@@ -34,13 +34,28 @@ them.
 | RAT-1 | GET-miss classification: respond **noSuchInstance** if the request OID is a strict prefix of a registered instance (e.g. `sysDescr` asked without `.0`) OR a registered instance is a strict prefix of the request (e.g. `sysDescr.0.5`); **noSuchObject** otherwise | RFC 3416 §4.2.1(2)/(3) is phrased over "potential variable prefixes", unknowable to an instance-only registry | ✔ VERIFIED qsnmp-agent-side: test_interop_agent getMissClassification (all four shapes, asserted through a live pysnmp manager). Matches net-snmp's observable "No Such Instance" behavior. **pysnmp 7.1.27 disagrees AND is itself non-compliant here** (wire-verified: noAccess(6)/genErr(5) — Appendix A.2) |
 | RAT-2 | GetBulk responses NEVER carry tooBig: bindings are trimmed to fit maxMessageSize, possibly to zero, with noError. tooBig exists only for Get/GetNext/Set responses, which carry EMPTY variable-bindings with the request-id echoed and error-index 0 | RFC 3416 §4.2.3(1) (bulk trim rule); §4.2.1 (tooBig re-format rule) | See V2-BULK-4, V2-GET-6 |
 | RAT-3 | v1 agent semantics: readOnly(4) is NEVER generated; v1 error responses echo the original varbind list unchanged; Counter64 is invisible to v1 (skip on GetNext, noSuchName on Get, silent drop of v1 packets carrying Counter64 values, snmpInASNParseErrs) | RFC 1157 §4.1.1 (readOnly absent from §4.1.x procedures); RFC 3584 §4.2.2.1/§4.2.2.2 | See CX-2..CX-8, RB-7 |
+| RAT-4 | An exception marker (noSuchObject/noSuchInstance/endOfMibView) as a varbind VALUE in a Get-class REQUEST is answered normally — request value fields are ignored (RFC 3416 §4.2) and the marker is grammar-valid in the VarBind CHOICE; in a Set-class request on a writable object it draws wrongType(7), never a drop | RFC 3416 §4.2, §4.2.1, §4.2.5(3) | Ratified by team-lead 2026-06-10. Evidence: corpus rb12_exception_in_request (answered) + rb12_exception_in_set (wrongType(7)) |
 
 ### 0b. Documented deviations
 
 | ID | Deviation | RFC text deviated from | Justification | Interop evidence |
 |----|-----------|------------------------|---------------|------------------|
 | DEV-1 | v1 tooBig responses use EMPTY variable-bindings (error-index 0) | RFC 1157 §4.1.2(3): "GetResponse-PDU of identical form" implies echoed varbinds | The echoed-list form is self-defeating — that response is frequently itself too big, which is exactly why RFC 3416 §4.2.1 changed to the empty-bindings re-format; RFC 3584 §4.4 maps tooBig across versions without comment. Ratified by team-lead | pysnmp v1 manager tolerance: to be recorded when the interop matrix runs (managers key on error-status, not bindings of error responses) |
-| DEV-2 | Indefinite-length BER is ACCEPTED on receive (decoded depth-limited by asn1), while qsnmp itself always emits definite-length | RFC 3417 §8(1) prohibits the indefinite form — read as binding the ENCODER; liberal receive ruled compliant | Robustness principle: be conservative in what you send, liberal in what you accept; asn1's indefinite decode is fuzz-hardened and depth-limited so the leniency carries no resource risk. Ratified by team-lead 2026-06-10 (overruling qa's stricter reading) | corpus rb5_indefinite_length: answered correctly, canary unaffected |
+| DEV-2 | Indefinite-length BER is ACCEPTED on receive (decoded depth-limited, maxDepth 16), while qsnmp itself always emits definite-length | RFC 3417 §8(1) prohibits the indefinite form — read as binding the ENCODER; liberal receive ruled compliant | Robustness principle: be conservative in what you send, liberal in what you accept; asn1's indefinite decode is fuzz-hardened and depth-limited so the leniency carries no resource risk. Receiver-strict mode considered and rejected (split reference-stack precedent: pysnmp accepts, net-snmp rejects — so the match-net-snmp tiebreaker does not apply; zero attack surface gained, parser already corpus-hardened). FINAL ruling by team-lead 2026-06-10 after one reversal cycle — recorded per rulings-history policy; a transiently-implemented strict mode was removed in favor of the depth bound | corpus rb5_indefinite_length: answered correctly, canary unaffected; rb5_constructed_string pins the related §8(2) form (either drop or answer tolerated, never crash) |
+
+### 0c. Codec-layer decode/validate policy (documented, codec)
+
+`decode()` = strict BER + lenient SNMP semantics; `validate()` flags
+semantic violations; `encode()` refuses them. Hard DECODE errors are the
+deliberate exceptions — cases where the RFC mandates discard or the
+representation forces it: IpAddress/agent-addr not exactly 4 octets
+(RFC 2578 §7.1.5), msgFlags not exactly 1 octet, privFlag without
+authFlag (RFC 3412 §7.2), version outside {0,1} for Message / ≠3 for
+V3Message. Range enforcement on validate: error-status 0..5 (v1) /
+0..18 (v2c), error-index 0..#varbinds, msgMaxSize 484..2^31−1 (carried
+verbatim; negotiation is flow-layer), engineBoots/Time carried verbatim
+(timeliness is #12's). DES decrypt tolerates 0..8 trailing pad octets
+(pysnmp pads a full block when aligned — legal per RFC 3414 §8.1.1.2).
 
 ---
 

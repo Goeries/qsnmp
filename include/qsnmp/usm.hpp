@@ -469,9 +469,6 @@ encryptScopedPdu(QByteArrayView scopedPduBer, QByteArrayView localizedPrivKey, q
                                   msg.usm.privParams, proto);
     if (!plain)
         return std::unexpected(plain.error());
-    // RFC 3417 §8(1) covers the (transmitted, then decrypted) ScopedPDU too.
-    if (qsnmp::detail::hasIndefiniteLength(asn1::buffer_view(*plain)))
-        return std::unexpected(qsnmp::detail::indefiniteLengthError());
     auto partial = asn1::ber_codec::decode_partial<wire::scoped_pdu>(asn1::buffer_view(*plain));
     if (!partial)
         return std::unexpected(Error::ber(partial.error()));

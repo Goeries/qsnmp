@@ -168,29 +168,65 @@ private slots:
         QVERIFY(!bad.encode().has_value());
     }
 
-    void rejectsIndefiniteLengthV3() {
-        // RFC 3417 §8(1) applies to the v3 wrapper and to the nested USM
-        // BER document alike.
+    void acceptsIndefiniteLengthV3OnReceive() {
+        // DEV-2 (FINAL): liberal receive applies to v3 wrappers and the
+        // nested USM BER document alike; emission stays definite-length.
         const auto definite = discoveryProbe().encode().value();
+        const auto expected = V3Message::decode(definite).value();
 
-        // Outer SEQUENCE in indefinite form.
-        QByteArray outerIndef = QByteArray::fromHex("3080") + definite.mid(2) + QByteArray::fromHex("0000");
+        const QByteArray outerIndef = QByteArray::fromHex("3080") + definite.mid(2) + QByteArray::fromHex("0000");
         auto r1 = V3Message::decode(outerIndef);
-        QVERIFY(!r1.has_value());
-        QVERIFY(r1.error().text().contains(QStringLiteral("3417")));
-        QCOMPARE(peekMsgId(outerIndef).value(), qint32(0x210d4b7a)); // peek still correlates
+        QVERIFY2(r1.has_value(), qPrintable(r1 ? QString() : r1.error().text()));
+        QCOMPARE(*r1, expected);
+        QCOMPARE(peekMsgId(outerIndef).value(), qint32(0x210d4b7a));
 
-        // UsmSecurityParameters SEQUENCE in indefinite form, hidden inside
-        // the primitive msgSecurityParameters OCTET STRING.
+        // UsmSecurityParameters SEQUENCE in indefinite form, inside the
+        // primitive msgSecurityParameters OCTET STRING.
         const auto usmIndef = QByteArray::fromHex("3040020103"
                                                   "30110204210d4b7a020300ffe3040104020103"
                                                   "041230800400020100020100040004000400 0000"
                                                   "301404000400a00e02040a0b0c0d0201000201003000");
         auto r2 = V3Message::decode(usmIndef);
-        QVERIFY(!r2.has_value());
-        QVERIFY(r2.error().text().contains(QStringLiteral("3417")));
+        QVERIFY2(r2.has_value(), qPrintable(r2 ? QString() : r2.error().text()));
+        QCOMPARE(*r2, expected);
 
-        QVERIFY(V3Message::decode(definite).has_value()); // control
+        QCOMPARE(r1->encode().value(), definite); // emission is canonical definite form
+    }
+
+    // ---- RFC 3414 §3.2 per-stage negative coverage (USM-2 alignment) ------------ //
+
+    void rejectsMalformedUsmDocument() {
+        // Valid envelope, garbage where UsmSecurityParameters should be:
+        // §3.2 step 1 parse-error path at primitive level.
+        V3Message msg = discoveryProbe();
+        auto bytes = msg.encode().value();
+        // The probe's USM blob is 04 10 30 0e ...: corrupt the inner SEQUENCE tag.
+        const auto pos = bytes.indexOf(QByteArray::fromHex("0410300e"));
+        QVERIFY(pos > 0);
+        bytes[pos + 2] = '\x04'; // SEQUENCE -> OCTET STRING: wrong shape
+        auto r = V3Message::decode(bytes);
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), Error::Kind::Ber);
+    }
+
+    void decryptRejectsBadCiphertextShapes() {
+        if (!crypto::privacyCompiled)
+            QSKIP("built without QSNMP_WITH_PRIVACY");
+        const auto key = usm::localizedKeyFromPassword("maplesyrup", kat("engine_id"), usm::AuthProtocol::Md5);
+
+        // §3.2 step 8 decryption-error paths, before any cipher runs:
+        // DES ciphertext not a block multiple...
+        if (crypto::desCbcStatus().available) {
+            auto r = usm::decryptScopedPdu(QByteArray(13, 'x'), key, 1, 2, QByteArray(8, 's'), usm::PrivProtocol::Des);
+            QVERIFY(!r.has_value());
+            QVERIFY(r.error().text().contains(QStringLiteral("multiple of 8")));
+        }
+        // ...and privacy parameters of the wrong length (both protocols).
+        for (auto proto : {usm::PrivProtocol::Des, usm::PrivProtocol::Aes128}) {
+            auto r = usm::decryptScopedPdu(QByteArray(16, 'x'), key, 1, 2, QByteArray(7, 's'), proto);
+            QVERIFY(!r.has_value());
+            QVERIFY(r.error().text().contains(QStringLiteral("8 octets")));
+        }
     }
 
     // ---- authentication --------------------------------------------------------- //

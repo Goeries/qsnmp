@@ -10,6 +10,7 @@
 
 #include <QtCoroutine/qtask.hpp>
 #include <QtCoroutine/qtcoroutine.hpp>
+#include <qsnmp/engineidentity.hpp>
 #include <qsnmp/session.hpp>
 
 using namespace std::chrono_literals;
@@ -203,7 +204,7 @@ private:
 QSnmpV3User authUser() {
     QSnmpV3User user;
     user.userName = QByteArrayLiteral("qsnmp-user");
-    user.authProtocol = usm::AuthProtocol::HmacSha1;
+    user.authProtocol = usm::AuthProtocol::Sha1;
     user.authPassword = QByteArrayLiteral("authpass123");
     user.securityLevel = SecurityLevel::AuthNoPriv;
     return user;
@@ -373,6 +374,61 @@ private slots:
         const auto r = waitFor(session.get({sysDescr0}));
         QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
         QCOMPARE(r->first().value.integer(), std::optional<qint32>(42));
+    }
+
+    // ---- authoritative engine identity (RFC 3411 §5 / 3414 §2.2) ----
+
+    void engineIdentityGeneratesAndPersists() {
+        std::optional<QSnmpEngineIdentity::State> store; // in-memory "disk"
+        const auto load = [&store] { return store; };
+        const auto save = [&store](const QSnmpEngineIdentity::State & s) {
+            store = s;
+            return true;
+        };
+
+        auto first = QSnmpEngineIdentity::start(load, save, 4242);
+        QVERIFY2(first.has_value(), qPrintable(first ? QString() : first.error()));
+        const QByteArray id = first->engineId();
+        // RFC 3411 §5: enterprise with the high bit set, format octet 5.
+        QCOMPARE(id.size(), 13);
+        QCOMPARE(quint8(id[0]) & 0x80, 0x80);
+        QCOMPARE(qFromBigEndian<quint32>(id.constData()) & 0x7fffffff, quint32(4242));
+        QCOMPARE(int(id[4]), 5);
+        QCOMPARE(first->boots(), quint32(1));
+        QVERIFY(first->engineTime() >= 0);
+
+        // "Restart": same identity, boots increments.
+        auto second = QSnmpEngineIdentity::start(load, save, 4242);
+        QVERIFY(second.has_value());
+        QCOMPARE(second->engineId(), id);
+        QCOMPARE(second->boots(), quint32(2));
+
+        // Window check: own clock is inside; stale boots is outside.
+        QVERIFY(second->inTimeWindow(2, second->engineTime()));
+        QVERIFY(!second->inTimeWindow(1, second->engineTime()));
+        QVERIFY(!second->inTimeWindow(2, second->engineTime() + 151));
+    }
+
+    void engineIdentityFileBacked() {
+        const QString path = QDir::temp().filePath(
+            QStringLiteral("qsnmp-engine-test-%1").arg(QRandomGenerator::global()->generate()));
+        const auto cleanup = qScopeGuard([&path] { QFile::remove(path); });
+
+        auto first = QSnmpEngineIdentity::startWithFile(path);
+        QVERIFY2(first.has_value(), qPrintable(first ? QString() : first.error()));
+        QCOMPARE(first->boots(), quint32(1));
+
+        auto second = QSnmpEngineIdentity::startWithFile(path);
+        QVERIFY(second.has_value());
+        QCOMPARE(second->engineId(), first->engineId());
+        QCOMPARE(second->boots(), quint32(2));
+    }
+
+    void engineIdentityRefusesWithoutPersistence() {
+        const auto load = [] { return std::optional<QSnmpEngineIdentity::State>{}; };
+        const auto saveFails = [](const QSnmpEngineIdentity::State &) { return false; };
+        const auto r = QSnmpEngineIdentity::start(load, saveFails);
+        QVERIFY(!r.has_value()); // unsaved boots would break replay protection
     }
 
     void authPrivWithoutSupportFailsFast() {

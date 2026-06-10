@@ -17,6 +17,7 @@ qsnmp_add_test(test_crypto)
 qsnmp_add_test(test_v3)
 qsnmp_add_test(test_transport)
 qsnmp_add_test(test_session)
+qsnmp_add_test(test_v3flow)
 qsnmp_add_test(test_agent)
 
 # pysnmp/pyasn1 interop suite (label "interop") — owned by qa, task #7.

@@ -161,6 +161,16 @@ add("rb5_indefinite_length", "RB-5",
     "indefinite-length (0x80) top-level SEQUENCE — encoder-side prohibition "
     "only (RFC 3417 §8); liberal receive ruled correct",
     b"\x30\x80" + GOOD[2:] + b"\x00\x00", expect="answer-allowed")
+# RFC 3417 §8(2) companion form: constructed-form OCTET STRING (tag 0x24)
+# for the community. Under DEV-2 (liberal receive, FINAL ruling) either a
+# drop (decoder rejects constructed primitives) or a normal answer is
+# acceptable — the case pins no-crash/no-mis-response, not the choice.
+add("rb5_constructed_string", "RB-5",
+    "community encoded as constructed-form OCTET STRING (0x24)",
+    tlv(0x30, ber_int(1) +
+        tlv(0x24, tlv(0x04, b"pub") + tlv(0x04, b"lic")) +
+        pdu(0xA0, 0x1234, varbind(SYSDESCR, NULL))),
+    expect="answer-allowed")
 # DoS guard probe (design-agent.md: GetBulk production is size-capped, not
 # repetition-driven): max-repetitions = 2^31-1 must yield one bounded,
 # datagram-sized response — never OOM, never hang.

@@ -414,41 +414,12 @@ inline std::expected<Message, Error> Message::fromWire(const wire::message & wm)
     return out;
 }
 
-namespace detail {
-
-// RFC 3417 §8(1): SNMP messages must use definite-length BER throughout —
-// "use of the indefinite form encoding is prohibited", for the message
-// wrapper and everything inside. The generic asn1 BER decoder rightly
-// accepts indefinite lengths (X.690 allows them); this transport-mapping
-// prohibition is SNMP-specific, so it is checked here. Recurses through
-// constructed elements only; primitive contents are opaque at this level
-// (nested BER documents like USM parameters get their own scan).
-inline bool hasIndefiniteLength(asn1::bytes_view data, int depth = 0) noexcept {
-    constexpr int maxDepth = 16;
-    if (depth > maxDepth)
-        return true; // pathological nesting: reject rather than under-scan
-    asn1::reader<asn1::ber> r(data, maxDepth);
-    while (!r.empty()) {
-        auto el = r.next();
-        if (!el)
-            return false; // malformed: let the decoder produce the precise BER error
-        if (el->indefinite)
-            return true;
-        if (el->constructed && hasIndefiniteLength(el->content, depth + 1))
-            return true;
-    }
-    return false;
-}
-
-inline Error indefiniteLengthError() {
-    return Error::semantic(QStringLiteral("indefinite-length BER is prohibited in SNMP messages (RFC 3417 §8)"));
-}
-
-} // namespace detail
-
+// Receive-side liberality (team ruling DEV-2, FINAL): RFC 3417 §8's
+// definite-length rule constrains ENCODERS only. qsnmp accepts the BER
+// sender's options (indefinite lengths, constructed strings) on receive —
+// the asn1 decoder resolves them depth-limited and safely — and never emits
+// them (the asn1 encoder produces definite minimal lengths exclusively).
 inline std::expected<Message, Error> Message::decode(QByteArrayView datagram) {
-    if (detail::hasIndefiniteLength(asn1::buffer_view(datagram)))
-        return std::unexpected(detail::indefiniteLengthError());
     auto wm = wire::decode(asn1::buffer_view(datagram));
     if (!wm)
         return std::unexpected(Error::ber(wm.error()));

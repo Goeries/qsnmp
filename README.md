@@ -118,12 +118,82 @@ Inputs from other threads are safe where documented: `request_stop()` on a
 back to the owning thread. A session must outlive the tasks it returned;
 to shut down, request stop, let the tasks settle, then destroy.
 
-## The Agent
+## The Agent: QSnmpAgent
 
-*Under construction — docs land with the agent engine examples.* The
-transport primitive (`QSnmpDatagramListener`) and the codec layer
-(`qsnmp::Message` and friends) the agent builds on are documented in
-`docs/design-transport.md` and `docs/design-codec.md`.
+A command responder + notification originator serving SNMPv1 and SNMPv2c
+with full RFC 3416 §4.2 / RFC 1157 §4.1 semantics, including the RFC 3584
+coexistence rules (Counter64 invisibility to v1, exception and error-status
+translation). One agent per port; requests are served strictly in arrival
+order, with bursts absorbed by a bounded queue.
+
+```cpp
+qsnmp::QSnmpAgent agent({
+    .port = 161,                        // 0 = ephemeral (tests)
+    .readCommunities = {"public"},
+    .writeCommunities = {"private"},    // write implies read
+});
+
+agent.enableSystemGroup({.descr = "my device", .name = "device-7"});
+agent.mib().insert(*qsnmp::Oid::fromString("1.3.6.1.4.1.4242.1.1.0"),
+                   qsnmp::Value::octetString("hello"));
+if (auto started = agent.start(); !started)
+    qFatal("%s", qPrintable(started.error()));
+```
+
+### The MIB registry
+
+`agent.mib()` maps **instance** OIDs (e.g. `sysDescr.0`) to value sources;
+the ordered map IS the MIB order, so exact GET and GETNEXT/GETBULK
+traversal need no extra wiring. Conceptual tables are registered one
+instance per cell.
+
+| source | registration | read cost |
+|---|---|---|
+| static `Value` | `insert(oid, value)` | copy |
+| writable static | `insertWritable(oid, initial)` | copy; SET replaces (type-checked) |
+| callback | `insert(oid, SyncReader)` | one call per request |
+| coroutine | `insert(oid, AsyncReader)` | awaited; the serve loop suspends, the thread never blocks |
+
+Writes follow the RFC 3416 §4.2.5 two-phase contract. A `WriteHandler`
+carries the optional pieces: `expectedType` (pre-checked → `wrongType`),
+`test()` returning the precise verdict (`wrongValue`, `wrongLength`,
+`inconsistentValue`, ...), `commit()`, and `undo()` for rollback when a
+later binding's commit fails — the engine guarantees all-or-nothing Sets
+with correct `commitFailed`/`undoFailed` reporting.
+
+The registry may be mutated at any time on the agent's thread — even from
+a suspended coroutine reader mid-walk; traversal re-seeks by OID cursor
+and never holds iterators across a suspension.
+
+### Notifications
+
+```cpp
+qsnmp::QSnmpTrapTarget nms{{QHostAddress("192.0.2.9"), 162}, "public", qsnmp::Version::V2c};
+agent.sendTrap(nms, *qsnmp::Oid::fromString("1.3.6.1.6.3.1.1.5.4"));   // linkUp
+auto acked = co_await agent.sendInform(nms, trapOid, objects);          // confirmed
+```
+
+One call serves both versions: v2c targets get an SNMPv2-Trap (sysUpTime.0
+and snmpTrapOID.0 prepended), v1 targets get the RFC 3584 §3.2-translated
+Trap-PDU (standard-trap mapping, enterprise derivation, agent-addr) —
+`sendTrapV1()` exists for callers who think in RFC 1157 terms. Informs are
+retransmitted until acknowledged, with transport vs remote-error vs
+malformed-ack outcomes distinguished in the result. Notifications leave
+from a second, ephemeral socket, so inform acks never mix with requests.
+
+### Conformance corners worth knowing
+
+- Unknown communities are dropped silently; `setAuthenticationFailureHandler`
+  is the hook for emitting authenticationFailure traps (suppressible, per
+  RFC 1157 §4.1.6.5).
+- tooBig responses carry empty bindings in both versions; GetBulk responses
+  are instead trimmed to `maxMessageSize` — never tooBig (RFC 3416 §4.2.3).
+- Ill-formed datagrams (bad BER, GetBulk-in-v1, Counter64 values in v1,
+  SMI-violating OIDs) are dropped without response and counted in
+  `agent.stats().silentDrops`.
+- The ruled interpretations and the one documented deviation live in
+  `docs/compliance.md` (RAT-1..3, DEV-1); design rationale in
+  `docs/design-agent.md`.
 
 ## Examples
 
@@ -134,11 +204,13 @@ Configure with `-DQSNMP_BUILD_EXAMPLES=ON`:
 | `qsnmpget` | session config, `get`, typed-error exit codes, `waitFor` bridge |
 | `qsnmpwalk` | `walk` with version-adaptive iteration, `--no-bulk`, result caps |
 | `qsnmptrapd` | trap/inform receive loop, normalized notifications, automatic inform acks |
+| `qsnmpagentd` | agent daemon: system group, every MIB value source, two-phase writes, startup trap, stats |
 
 ```sh
 ./examples/qsnmpget -c public 192.0.2.1 1.3.6.1.2.1.1.1.0
 ./examples/qsnmpwalk -v 1 192.0.2.1 1.3.6.1.2.1.1
 ./examples/qsnmptrapd -p 10162    # unprivileged port for experiments
+./examples/qsnmpagentd -p 10161 -w private --trap-target 127.0.0.1:10162
 ```
 
 ## Version support

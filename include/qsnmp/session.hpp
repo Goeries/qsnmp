@@ -640,8 +640,11 @@ private:
                         usm::localizedKeyFromPassword(user.privPassword, m_engine.engineId, user.authProtocol);
             }
             m_engine.discovered = true;
-            // Some engines already report their clock here; adopt it.
-            m_engine.updateTimeline(resp->usm);
+            // Deliberately NOT adopting boots/time here: the discovery
+            // Report is unauthenticated by necessity, and a spoofed clock
+            // would poison our timeline (RFC 3414 §3.2.7b only updates
+            // from authentic messages). The authenticated step-2 exchange
+            // below is the only trusted clock source.
         }
 
         if (user.securityLevel != SecurityLevel::NoAuthNoPriv && !m_engine.timeSynced) {

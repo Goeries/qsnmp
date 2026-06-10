@@ -418,32 +418,30 @@ private slots:
 
     // ---- RFC 3417 §8: indefinite-length BER is prohibited in SNMP ---------------- //
 
-    void rejectsIndefiniteLengthMessages() {
-        // Same sysDescr GetRequest, but the outer SEQUENCE uses the
-        // indefinite form (30 80 ... 00 00). Valid X.690 BER — prohibited
-        // by the SNMP transport mapping.
+    void acceptsIndefiniteLengthOnReceive() {
+        // DEV-2 (FINAL team ruling): RFC 3417 §8's definite-length rule
+        // constrains encoders only; receive is liberal. PINNED here so the
+        // behavior cannot regress in either direction without revisiting
+        // the ruling.
         const auto definite =
             hexToBytes("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
-        QByteArray indefinite = hexToBytes("3080") + definite.mid(2) + QByteArray::fromHex("0000");
-        auto r = Message::decode(indefinite);
-        QVERIFY(!r.has_value());
-        QCOMPARE(r.error().kind(), Error::Kind::Semantic);
-        QVERIFY(r.error().text().contains(QStringLiteral("3417")));
+        const auto expected = decodeOrFail(definite);
 
-        // Nested indefinite (PDU a0 80 ... 00 00) inside a definite outer
-        // SEQUENCE must be caught too.
+        // Outer SEQUENCE in indefinite form (30 80 ... 00 00).
+        const QByteArray outerIndef = hexToBytes("3080") + definite.mid(2) + QByteArray::fromHex("0000");
+        QCOMPARE(decodeOrFail(outerIndef), expected);
+        QCOMPARE(peekRequestId(outerIndef).value(), 0x1234);
+
+        // Nested indefinite PDU (a0 80 ... 00 00) inside a definite outer.
         const auto pduBody = QByteArray::fromHex("02021234020100020100300e300c06082b060102010101000500");
-        QByteArray nested = QByteArray::fromHex("02010104067075626c6963a080") + pduBody + QByteArray::fromHex("0000");
-        QByteArray msg = QByteArray::fromHex(QByteArray("30") + QByteArray::number(nested.size(), 16)) + nested;
-        auto r2 = Message::decode(msg);
-        QVERIFY(!r2.has_value());
-        QCOMPARE(r2.error().kind(), Error::Kind::Semantic);
-        QVERIFY(r2.error().text().contains(QStringLiteral("3417")));
+        const QByteArray nested =
+            QByteArray::fromHex("02010104067075626c6963a080") + pduBody + QByteArray::fromHex("0000");
+        const QByteArray msg = QByteArray::fromHex(QByteArray("30") + QByteArray::number(nested.size(), 16)) + nested;
+        QCOMPARE(decodeOrFail(msg), expected);
 
-        // The definite original still decodes, and the peeks still work on
-        // indefinite input (correlation is not a compliance verdict).
-        QVERIFY(Message::decode(definite).has_value());
-        QCOMPARE(peekRequestId(indefinite).value(), 0x1234);
+        // ...while EMISSION stays canonical: re-encoding the liberally
+        // received message yields the definite minimal-length bytes.
+        QCOMPARE(decodeOrFail(outerIndef).encode().value(), definite);
     }
 
     // ---- peekVersion (single-socket version dispatch) ----------------------------- //
