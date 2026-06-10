@@ -13,8 +13,10 @@ endfunction()
 qsnmp_add_test(test_scaffold)
 qsnmp_add_test(test_wire)
 qsnmp_add_test(test_message)
+qsnmp_add_test(test_crypto)
 qsnmp_add_test(test_transport)
 qsnmp_add_test(test_session)
+qsnmp_add_test(test_agent)
 
 # pysnmp/pyasn1 interop suite (label "interop") — owned by qa, task #7.
 add_subdirectory(interop)

@@ -13,3 +13,4 @@ function(qsnmp_add_interop_test name)
 endfunction()
 
 qsnmp_add_interop_test(test_interop_codec)
+qsnmp_add_interop_test(test_interop_manager)

@@ -81,11 +81,9 @@ jobs:
       - name: Interop tests (qsnmp vs pysnmp)
         env:
           QSNMP_INTEROP_PYTHON: ${{ github.workspace }}/.venv/bin/python
-        # TODO(task #7): flip --no-tests=ignore to --no-tests=error when the
-        # interop suite lands in tests/interop/ with the "interop" label.
         run: >
           ctest --test-dir build --output-on-failure -L interop
-          --no-tests=ignore
+          --no-tests=error
 
   tidy:
     runs-on: ubuntu-24.04

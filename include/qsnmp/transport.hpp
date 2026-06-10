@@ -274,6 +274,7 @@ struct QSnmpTransportStats {
     quint64 matched = 0;            // responses delivered to a pending request
     quint64 droppedUnmatched = 0;   // no request-id / unknown id / late duplicate
     quint64 droppedWrongSource = 0; // correct id but unexpected source endpoint
+    quint64 droppedFiltered = 0;    // rejected by the request's response filter
 };
 
 // Correlates responses to in-flight requests by a correlation id.
@@ -287,6 +288,18 @@ struct QSnmpTransportStats {
 class QSnmpTransport {
 public:
     using CorrelationIdPeek = std::function<std::optional<qint32>(QByteArrayView)>;
+
+    // Per-request authenticity gate, in the CorrelationIdPeek spirit: runs
+    // over the raw bytes of a correlated, source-verified datagram BEFORE
+    // it completes the pending request. Returning false drops the datagram
+    // (counted as droppedFiltered) and leaves the request armed with its
+    // remaining timeout/attempt budget — the genuine response can still
+    // arrive. v1/v2c sessions verify the community string here (the
+    // community is the authenticator: an off-path attacker who can guess
+    // the request-id but not the community must not be able to abort live
+    // requests, RFC 1157 §4.1.1 discard rule); a v3 transport would check
+    // the security parameters instead. Must never throw.
+    using ResponseFilter = std::function<bool(const QByteArray &)>;
 
     explicit QSnmpTransport(CorrelationIdPeek peek)
         : m_peek(std::move(peek)),
@@ -348,10 +361,12 @@ public:
     // entry lives across attempts). RFC 3416 §4.1 permits either id-reuse
     // or a fresh id per retransmission; qsnmp reuses, trading per-attempt
     // RTT measurement for late-response tolerance [compliance CC-3].
-    QtCoroutine::QTask<std::expected<QByteArray, QSnmpTransportError>> sendRequest(QByteArray payload, Endpoint to,
-                                                                                   qint32 requestId,
-                                                                                   QSnmpRetryPolicy policy = {},
-                                                                                   std::stop_token st = {}) {
+    //
+    // `filter` (optional) gates correlated datagrams on authenticity — see
+    // ResponseFilter. Rejected datagrams do not consume the request.
+    QtCoroutine::QTask<std::expected<QByteArray, QSnmpTransportError>>
+    sendRequest(QByteArray payload, Endpoint to, qint32 requestId, QSnmpRetryPolicy policy = {},
+                std::stop_token st = {}, ResponseFilter filter = {}) {
         if (!m_listener.isBound())
             co_return std::unexpected(
                 QSnmpTransportError{TransportErrorKind::NotOpen, QStringLiteral("transport is not open"), 0});
@@ -368,6 +383,7 @@ public:
                                     QStringLiteral("request-id %1 is already in flight").arg(requestId), 0});
 
         Pending entry(to);
+        entry.filter = std::move(filter);
         m_pending.insert(requestId, &entry);
         // Runs at co_return and also if the caller destroys the task while
         // it is suspended (frame destruction unwinds locals).
@@ -439,6 +455,7 @@ private:
             doorbell.setSingleShot(true);
         }
         Endpoint expectedSource;
+        ResponseFilter filter;
         std::optional<QByteArray> response;
         // Rung (started with 0ms) by dispatch() once `response` is stored.
         // QTimer::timeout is an existing Qt signal, so this stays moc-free
@@ -466,6 +483,13 @@ private:
         if (datagram.senderPort() != entry->expectedSource.port ||
             !datagram.senderAddress().isEqual(entry->expectedSource.address)) {
             ++m_stats.droppedWrongSource;
+            return;
+        }
+        // Authenticity gate: a rejected datagram must NOT consume the
+        // request — the entry stays armed with its remaining timeout and
+        // attempt budget so the genuine response can still arrive.
+        if (entry->filter && !entry->filter(data)) {
+            ++m_stats.droppedFiltered;
             return;
         }
         entry->response = std::move(data);

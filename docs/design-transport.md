@@ -85,11 +85,17 @@ return Timeout (attempts = retries + 1)
 Dispatch (push handler on the internal listener): peek id → look up the
 pending entry [compliance CC-2: many in flight] → verify the source
 endpoint equals the request's destination (tolerant IPv4-mapped compare;
-mismatches counted as `droppedWrongSource` — anti-spoof/stale) → store the
-response, remove the entry, ring the entry's doorbell. Unknown ids, late
-duplicates (entry already removed) and unparseable datagrams are counted
-as `droppedUnmatched`. Stats: `sent / retransmissions / sendFailures /
-matched / droppedUnmatched / droppedWrongSource`, plus `pendingCount()`.
+mismatches counted as `droppedWrongSource` — anti-spoof/stale) → apply
+the request's optional `ResponseFilter` (authenticity gate: a rejected
+datagram is counted as `droppedFiltered` and dropped WITHOUT consuming
+the request — the entry stays armed with its remaining timeout/attempt
+budget; v1/v2c sessions verify the community here per the RFC 1157
+§4.1.1 discard rule, a v3 transport would check security parameters) →
+store the response, remove the entry, ring the entry's doorbell. Unknown
+ids, late duplicates (entry already removed) and unparseable datagrams
+are counted as `droppedUnmatched`. Stats: `sent / retransmissions /
+sendFailures / matched / droppedUnmatched / droppedWrongSource /
+droppedFiltered`, plus `pendingCount()`.
 
 Errors are values: `std::expected<QByteArray, QSnmpTransportError>` with
 kind ∈ {Timeout, Cancelled, NetworkError, MessageTooLarge, NotOpen,

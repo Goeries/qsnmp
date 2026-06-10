@@ -37,6 +37,33 @@ namespace qsnmp {
 // interim version that briefly lived here.
 
 // ------------------------------------------------------------------
+// peekCommunity — shallow community extraction for the response filter
+// ------------------------------------------------------------------
+//
+// Same TLV walk as peekRequestId, stopping at the community field. Returns
+// a view INTO `datagram` (valid only while the datagram bytes live); the
+// session's transport ResponseFilter compares it against the configured
+// community to discard unauthenticated injections without consuming the
+// pending request (RFC 1157 §4.1.1). Returns nullopt for anything that
+// does not parse that far. Never throws.
+[[nodiscard]] inline std::optional<QByteArrayView> peekCommunity(QByteArrayView datagram) noexcept {
+    constexpr std::uint32_t maxDepth = 16;
+    asn1::reader<asn1::ber> outer(asn1::buffer_view(datagram), maxDepth);
+    const auto msg = outer.next(); // Message ::= SEQUENCE
+    if (!msg || msg->tag != asn1::tags::sequence || !msg->constructed)
+        return std::nullopt;
+    asn1::reader<asn1::ber> fields(msg->content, maxDepth);
+    const auto version = fields.next(); // INTEGER version
+    if (!version || version->tag != asn1::tags::integer || version->constructed)
+        return std::nullopt;
+    const auto community = fields.next(); // OCTET STRING community
+    if (!community || community->tag != asn1::tags::octet_string || community->constructed)
+        return std::nullopt;
+    return QByteArrayView(reinterpret_cast<const char *>(community->content.data()),
+                          static_cast<qsizetype>(community->content.size()));
+}
+
+// ------------------------------------------------------------------
 // QSnmpError
 // ------------------------------------------------------------------
 
@@ -369,7 +396,16 @@ private:
         if (!encoded)
             co_return std::unexpected(QSnmpError::fromDecode(encoded.error()));
 
-        auto raw = co_await m_transport.sendRequest(*encoded, m_config.target, pdu.requestId, m_config.retry, st);
+        // Response filter: a correlated datagram whose community does not
+        // match is unauthenticated noise — it is dropped (counted as
+        // transport().stats().droppedFiltered) WITHOUT consuming the
+        // pending request, per the RFC 1157 §4.1.1 discard rule. An
+        // off-path attacker guessing the request-id but not the community
+        // cannot abort a live request; the genuine response still lands.
+        auto raw = co_await m_transport.sendRequest(*encoded, m_config.target, pdu.requestId, m_config.retry, st,
+                                                    [community = m_config.community](const QByteArray & datagram) {
+                                                        return peekCommunity(datagram) == QByteArrayView(community);
+                                                    });
         if (!raw)
             co_return std::unexpected(QSnmpError::fromTransport(std::move(raw.error())));
 
@@ -397,9 +433,10 @@ private:
                 QSnmpError::mismatch(QStringLiteral("response version %1 does not match session version %2")
                                          .arg(static_cast<qint32>(response.version))
                                          .arg(static_cast<qint32>(m_config.version))));
-        // RFC expects community mismatches to be discarded; the transport
-        // has already consumed the correlation id, so qsnmp surfaces a
-        // typed Mismatch instead of waiting for a retransmission.
+        // Defense-in-depth backstop only: community mismatches are
+        // discarded at the transport (response filter) without consuming
+        // the request, per RFC 1157 §4.1.1 — a datagram reaching this
+        // check has already passed the shallow community comparison.
         if (response.community != m_config.community)
             return std::unexpected(
                 QSnmpError::mismatch(QStringLiteral("response community does not match session community")));

@@ -249,16 +249,79 @@ private slots:
         QCOMPARE(agent.received(), 2); // initial + 1 retransmission
     }
 
-    void communityMismatchIsMismatch() {
+    void communityMismatchDroppedThenGenuineWins() {
+        // The injection-DoS scenario: an attacker-style wrong-community
+        // response arrives FIRST (correlated id, right source), then the
+        // genuine one. The request must succeed with the genuine payload —
+        // the bogus datagram is discarded per RFC 1157 §4.1.1 without
+        // consuming the pending entry.
+        QUdpSocket raw;
+        QVERIFY(raw.bind(QHostAddress::LocalHost, 0));
+        QObject::connect(&raw, &QUdpSocket::readyRead, &raw, [&raw] {
+            while (raw.hasPendingDatagrams()) {
+                const QNetworkDatagram d = raw.receiveDatagram();
+                const auto m = Message::decode(d.data());
+                if (!m)
+                    continue;
+                Message bogus = respond(*m, {VarBind{sysDescr0, Value::integer(666)}});
+                bogus.community = "wrong";
+                const auto bogusBytes = bogus.encode();
+                Q_ASSERT(bogusBytes.has_value());
+                raw.writeDatagram(*bogusBytes, d.senderAddress(), d.senderPort());
+
+                const Message genuine = respond(*m, {VarBind{sysDescr0, Value::integer(42)}});
+                const auto genuineBytes = genuine.encode();
+                Q_ASSERT(genuineBytes.has_value());
+                raw.writeDatagram(*genuineBytes, d.senderAddress(), d.senderPort());
+            }
+        });
+
+        QSnmpSessionConfig cfg;
+        cfg.target = {QHostAddress(QHostAddress::LocalHost), raw.localPort()};
+        cfg.bindAddress = QHostAddress::LocalHost;
+        cfg.retry = {500ms, 0};
+        QSnmpSession session(cfg);
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->first().value.integer(), std::optional<qint32>(42)); // the genuine one
+        QCOMPARE(session.transport().stats().droppedFiltered, quint64(1));
+        QCOMPARE(session.transport().stats().matched, quint64(1));
+    }
+
+    void communityMismatchNeverAbortsRequest() {
+        // Only wrong-community responses arrive: the request must run out
+        // its full timeout budget (NOT fail fast with a typed error — that
+        // was the rejected deviation, an injection-DoS vector).
         FakeAgent agent([](const Message & m) -> std::optional<Message> {
             Message reply = respond(m, std::get<Pdu>(m.pdu).varbinds);
             reply.community = "other";
             return reply;
         });
-        QSnmpSession session(configFor(agent));
+        auto cfg = configFor(agent);
+        cfg.retry = {40ms, 1};
+        QSnmpSession session(cfg);
+
         const auto r = waitFor(session.get({sysDescr0}));
         QVERIFY(!r.has_value());
-        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+        QVERIFY(r.error().isTimeout()); // exhausted budget, not aborted
+        QCOMPARE(agent.received(), 2);  // both attempts went out
+        QVERIFY(session.transport().stats().droppedFiltered >= 1);
+        QCOMPARE(session.transport().stats().matched, quint64(0));
+    }
+
+    void peekCommunityExtractsShallowly() {
+        Pdu pdu;
+        pdu.type = PduType::Response;
+        pdu.requestId = 5;
+        const auto encoded = Message{Version::V2c, "s3cret", pdu}.encode();
+        QVERIFY(encoded.has_value());
+        QCOMPARE(peekCommunity(*encoded), std::optional<QByteArrayView>(QByteArrayView("s3cret")));
+        QCOMPARE(peekCommunity(QByteArrayLiteral("junk")), std::nullopt);
+        QCOMPARE(peekCommunity(QByteArray()), std::nullopt);
+        // Truncations must never crash or misparse.
+        for (qsizetype len = 0; len < encoded->size(); ++len)
+            static_cast<void>(peekCommunity(QByteArrayView(encoded->constData(), len)));
     }
 
     void getBulkRejectedOnV1Session() {

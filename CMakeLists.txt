@@ -34,6 +34,40 @@ target_link_libraries(qsnmp INTERFACE
     Qt6::Network
 )
 
+# --- SNMPv3 privacy (task #6): DES/AES via OpenSSL EVP --------------------
+# AUTO (default): enabled when OpenSSL >= 3.0 is found, silently skipped
+#                 otherwise (qsnmp then supports noAuthNoPriv/authNoPriv only;
+#                 authentication needs no OpenSSL — it uses Qt crypto).
+# ON:             required — configuration fails without OpenSSL.
+# OFF:            never link OpenSSL.
+# Note: single-DES (usmDESPrivProtocol) additionally needs OpenSSL's *legacy*
+# provider at runtime; qsnmp::crypto::desCbcStatus() reports that clearly.
+set(QSNMP_WITH_PRIVACY "AUTO" CACHE STRING "SNMPv3 privacy support via OpenSSL (AUTO/ON/OFF)")
+set_property(CACHE QSNMP_WITH_PRIVACY PROPERTY STRINGS AUTO ON OFF)
+
+if(NOT QSNMP_WITH_PRIVACY MATCHES "^(AUTO|ON|OFF)$")
+    message(FATAL_ERROR "QSNMP_WITH_PRIVACY must be AUTO, ON or OFF (got '${QSNMP_WITH_PRIVACY}')")
+endif()
+
+set(QSNMP_PRIVACY_ENABLED FALSE)
+if(QSNMP_WITH_PRIVACY STREQUAL "ON")
+    find_package(OpenSSL 3.0 REQUIRED)
+    set(QSNMP_PRIVACY_ENABLED TRUE)
+elseif(QSNMP_WITH_PRIVACY STREQUAL "AUTO")
+    find_package(OpenSSL 3.0 QUIET)
+    if(OPENSSL_FOUND)
+        set(QSNMP_PRIVACY_ENABLED TRUE)
+    endif()
+endif()
+
+if(QSNMP_PRIVACY_ENABLED)
+    target_link_libraries(qsnmp INTERFACE OpenSSL::Crypto)
+    target_compile_definitions(qsnmp INTERFACE QSNMP_HAS_PRIVACY=1)
+    message(STATUS "qsnmp: SNMPv3 privacy enabled (OpenSSL ${OPENSSL_VERSION})")
+else()
+    message(STATUS "qsnmp: SNMPv3 privacy disabled (QSNMP_WITH_PRIVACY=${QSNMP_WITH_PRIVACY}) — auth-only USM")
+endif()
+
 if(PROJECT_IS_TOP_LEVEL)
     enable_testing()
     add_subdirectory(tests)

@@ -25,10 +25,17 @@ Deliberate choices:
   (noSuchName/badValue/readOnly — proxy compatibility) [CC-6].
 - **Error responses return no varbinds** — RFC 3416 §4.2.4 says receivers
   ignore the values [CC-7]; the error carries index + OID instead.
-- **Community mismatch is a `Mismatch` error**, not a silent drop: the
-  transport has already consumed the correlation id, so waiting for a
-  retransmission cannot succeed. Documented deviation from the
-  drop-silently reading; revisit if interop testing objects.
+- **Community mismatches are discarded, not surfaced** (RFC 1157 §4.1.1).
+  The session installs a transport `ResponseFilter` that shallow-compares
+  the response community (`peekCommunity`) before a correlated datagram
+  may complete the request: a mismatch is dropped (counted as
+  `transport().stats().droppedFiltered`) and the pending request stays
+  armed with its remaining timeout/attempt budget, so the genuine response
+  still lands. Security rationale: the community is the authenticator —
+  failing fast on a bad community would let an off-path attacker who can
+  spoof the source endpoint and guess the request-id (but who does NOT
+  know the community) abort live requests. The post-decode community
+  check in `checkResponse` remains as a defense-in-depth backstop only.
 
 ## QSnmpSession
 

@@ -322,6 +322,27 @@ private slots:
         QCOMPARE(transport.stats().matched, quint64(0));
     }
 
+    void responseFilterRejectsWithoutConsuming() {
+        // A correlated, source-verified datagram rejected by the filter
+        // must not complete the request: the entry stays armed and the
+        // next (accepted) datagram wins.
+        FakeResponder responder([](QUdpSocket & s, const QNetworkDatagram & d) {
+            s.writeDatagram(d.data() + "/BAD", d.senderAddress(), d.senderPort());
+            s.writeDatagram(d.data() + "/GOOD", d.senderAddress(), d.senderPort());
+        });
+        auto transport = makeTransport();
+        QVERIFY(transport.open(QHostAddress::LocalHost).has_value());
+
+        const qint32 id = transport.allocateRequestId();
+        const auto r = waitFor(transport.sendRequest(makePayload(id), responder.endpoint(), id, {1s, 0}, {},
+                                                     [](const QByteArray & data) { return !data.endsWith("/BAD"); }));
+        QVERIFY(r.has_value());
+        QVERIFY(r->endsWith("/GOOD"));
+        QCOMPARE(transport.stats().droppedFiltered, quint64(1));
+        QCOMPARE(transport.stats().matched, quint64(1));
+        QCOMPARE(transport.pendingCount(), 0);
+    }
+
     void garbageDatagramIgnored() {
         // Something that the peek can't parse at all (3 bytes).
         FakeResponder responder([](QUdpSocket & s, const QNetworkDatagram & d) {
