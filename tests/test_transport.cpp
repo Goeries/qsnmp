@@ -11,6 +11,7 @@
 #include <QUdpSocket>
 #include <QtEndian>
 
+#include <array>
 #include <chrono>
 #include <thread>
 
@@ -388,25 +389,30 @@ private slots:
         // the resume is marshalled back to the owning thread. Exercise it
         // from a real second thread — not a timer on the owning loop —
         // so the cross-thread stop_callback → queued-resume path is what
-        // actually runs (and what TSan sees in sanitizer CI).
+        // actually runs (and what TSan sees in sanitizer CI). Looped with
+        // varied delays so the stop lands in different suspension states:
+        // before the first await, mid-await, racing the event loop.
         FakeResponder silent(nullptr);
         auto transport = makeTransport();
         QVERIFY(transport.open(QHostAddress::LocalHost).has_value());
 
-        std::stop_source stop;
-        const qint32 id = transport.allocateRequestId();
-        auto task = transport.sendRequest(makePayload(id), silent.endpoint(), id, {10s, 0}, stop.get_token());
+        constexpr std::array<int, 5> delaysMs{0, 1, 3, 10, 30};
+        for (int i = 0; i < 25; ++i) {
+            std::stop_source stop;
+            const qint32 id = transport.allocateRequestId();
+            auto task = transport.sendRequest(makePayload(id), silent.endpoint(), id, {10s, 0}, stop.get_token());
 
-        std::thread stopper([&stop] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
-            stop.request_stop();
-        });
-        const auto r = waitFor(task);
-        stopper.join();
+            std::thread stopper([&stop, delay = delaysMs[static_cast<std::size_t>(i) % delaysMs.size()]] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+                stop.request_stop();
+            });
+            const auto r = waitFor(task);
+            stopper.join();
 
-        QVERIFY(!r.has_value());
-        QCOMPARE(r.error().kind, TransportErrorKind::Cancelled);
-        QCOMPARE(transport.pendingCount(), 0); // settled cleanly on the owning thread
+            QVERIFY(!r.has_value());
+            QCOMPARE(r.error().kind, TransportErrorKind::Cancelled);
+            QCOMPARE(transport.pendingCount(), 0); // settled cleanly on the owning thread
+        }
     }
 
     void taskDestructionDeregisters() {

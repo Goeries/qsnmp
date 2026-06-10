@@ -203,6 +203,29 @@ add("rb6_counter32_overwide", "RB-6",
     message(1, b"public",
             pdu(0xA0, 1, varbind(SYSDESCR, tlv(0x41, b"\x01" * 6)))))
 
+# V2-BULK-7: negative non-repeaters/max-repetitions are outside INTEGER
+# (0..max-bindings); common practice (pysnmp, net-snmp) clamps to 0. Either
+# a clamped answer or a drop is robust — pin no-crash/no-mis-response.
+add("rb5_bulk_negative_fields", "RB-5",
+    "GetBulk with non-repeaters=-1 and max-repetitions=-1",
+    message(1, b"public",
+            tlv(0xA5, ber_int(0x78) + ber_int(-1) + ber_int(-1) +
+                tlv(0x30, varbind(SYSDESCR, NULL)))),
+    expect="answer-allowed")
+# V2-SET-4: same variable named twice with different values — valid SNMP,
+# assignment implementation-specific, must never crash. Targets the
+# writable string (registered by the robustness runner).
+add("rb12_duplicate_varbind_set", "RB-12",
+    "SetRequest naming 1.3.6.1.4.1.99999.1.3.0 twice with different values",
+    message(1, b"public",
+            tlv(0xA3, ber_int(0x79) + ber_int(0) + ber_int(0) +
+                tlv(0x30,
+                    varbind(ber_oid([1, 3, 6, 1, 4, 1, 99999, 1, 3, 0]),
+                            tlv(0x04, b"first")) +
+                    varbind(ber_oid([1, 3, 6, 1, 4, 1, 99999, 1, 3, 0]),
+                            tlv(0x04, b"second"))))),
+    expect="answer-allowed")
+
 # RB-7: Counter64 in a v1 message (RFC 3584 §4.2.2.1: discard, no response)
 add("rb7_counter64_in_v1_set", "RB-7",
     "v1 SetRequest carrying a Counter64 value",

@@ -5,6 +5,9 @@
 // shallow peekRequestId used for transport correlation.
 #include <QtTest/QtTest>
 
+#include <array>
+#include <thread>
+
 #include <QNetworkDatagram>
 #include <QUdpSocket>
 
@@ -677,6 +680,37 @@ private slots:
     }
 
     // ---- cancellation ------------------------------------------------
+
+    void cancellationFromAnotherThreadLooped() {
+        // Directive evidence for the README thread-affinity claim at the
+        // SESSION level (the transport-level twin lives in
+        // test_transport.cpp): request_stop() from a real second thread
+        // must settle a pending verb cleanly on the owning thread. Looped
+        // with varied delays so the stop lands before the first await,
+        // mid-await, and racing the event loop; run under TSan in
+        // sanitizer CI.
+        FakeAgent silent([](const Message &) { return std::nullopt; });
+        auto cfg = configFor(silent);
+        cfg.retry = {10s, 0};
+        QSnmpSession session(cfg);
+
+        constexpr std::array<int, 5> delaysMs{0, 1, 3, 10, 30};
+        for (int i = 0; i < 25; ++i) {
+            std::stop_source stop;
+            auto task = session.get({sysDescr0}, stop.get_token());
+
+            std::thread stopper([&stop, delay = delaysMs[static_cast<std::size_t>(i) % delaysMs.size()]] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+                stop.request_stop();
+            });
+            const auto r = waitFor(task);
+            stopper.join();
+
+            QVERIFY(!r.has_value());
+            QVERIFY(r.error().isCancelled());
+            QCOMPARE(session.transport().pendingCount(), 0);
+        }
+    }
 
     void walkCancelsPromptly() {
         FakeAgent agent([n = quint64(0)](const Message & m) mutable -> std::optional<Message> {

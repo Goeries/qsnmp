@@ -1,0 +1,26 @@
+# ThreadSanitizer suppressions for the qsnmp test suite.
+#
+# Everything here targets UNINSTRUMENTED system libraries (no TSan-built
+# Qt/glib on the CI image). qsnmp and qtcoroutine are header-only and
+# compile fully instrumented into the test binaries, so a genuine race in
+# project code cannot hide behind these entries — they only silence
+# reports whose racing accesses lie entirely inside the listed modules.
+#
+# CI usage (concatenate with qtcoroutine's own suppressions):
+#   cat external/qtcoroutine/tests/tsan.supp tests/tsan.supp > tsan-combined.supp
+#   TSAN_OPTIONS="suppressions=$PWD/tsan-combined.supp" ctest ...
+# On WSL, additionally run tests via `setarch $(uname -m) -R` — ASLR
+# breaks TSan's expected memory mappings.
+
+# glib/gio: GSocket worker internals (Qt's glib event dispatcher) and the
+# GType recursive mutex, which TSan misreads as a double lock.
+called_from_lib:libgio-2.0.so
+called_from_lib:libglib-2.0.so
+called_from_lib:libgobject-2.0.so
+
+# libproxy backend, loaded by gio for proxy resolution during socket
+# setup; long-known sanitizer noise source.
+called_from_lib:libpxbackend-1.0.so
+
+# QTest's own bookkeeping allocations during qRun teardown.
+called_from_lib:libQt6Test.so
