@@ -406,6 +406,30 @@ inline std::expected<Message, Error> Message::decode(QByteArrayView datagram) {
 // messages (different structure after the version field) and for anything
 // malformed. A nullopt is NOT a verdict on the datagram (full decode decides
 // that); a value is NOT a guarantee the rest of the message parses.
+namespace detail {
+
+// Two's-complement INTEGER contents of an element, if it is a primitive
+// INTEGER whose value fits qint32. Tolerates non-minimal encodings — the
+// strict check belongs to the full decode; a peek that correlates first
+// lets the session surface the decode diagnostic on the right pending
+// request. Anything beyond 8 octets cannot be a 32-bit value from any
+// real sender.
+inline std::optional<qint32> peekInt32(const asn1::result<asn1::element> & el) noexcept {
+    if (!el || el->tag != asn1::tags::integer || el->constructed)
+        return std::nullopt;
+    const auto c = el->content;
+    if (c.empty() || c.size() > 8)
+        return std::nullopt;
+    qint64 v = (std::to_integer<quint8>(c[0]) & 0x80) != 0 ? -1 : 0;
+    for (const std::byte b : c)
+        v = (v << 8) | std::to_integer<quint8>(b);
+    if (v < std::numeric_limits<qint32>::min() || v > std::numeric_limits<qint32>::max())
+        return std::nullopt;
+    return static_cast<qint32>(v);
+}
+
+} // namespace detail
+
 inline std::optional<qint32> peekRequestId(QByteArrayView datagram) noexcept {
     constexpr std::uint32_t maxDepth = 16; // SNMP nests ~6 deep; bounds indefinite-length scans
     asn1::reader<asn1::ber> outer(asn1::buffer_view(datagram), maxDepth);
@@ -428,22 +452,54 @@ inline std::optional<qint32> peekRequestId(QByteArrayView datagram) noexcept {
         return std::nullopt; // v1 Trap-PDU has no request-id; unknown tags have unknown shapes
 
     asn1::reader<asn1::ber> inner(pdu->content, maxDepth);
-    auto requestId = inner.next(); // request-id INTEGER, first PDU field
-    if (!requestId || requestId->tag != asn1::tags::integer || requestId->constructed)
-        return std::nullopt;
+    return detail::peekInt32(inner.next()); // request-id INTEGER, first PDU field
+}
 
-    // Two's-complement contents; tolerate non-minimal encodings (the strict
-    // check belongs to the full decode) but anything beyond 8 octets cannot
-    // be a 32-bit id from any real sender.
-    const auto c = requestId->content;
-    if (c.empty() || c.size() > 8)
+// Shallow community extraction for the session's response filter: same TLV
+// walk as peekRequestId, stopping at the community field. Returns a view
+// INTO `datagram` (valid only while the datagram bytes live) so the caller
+// can compare without allocating; mismatches are dropped without consuming
+// the pending request (RFC 1157 §4.1.1 discard rule). nullopt for anything
+// that does not parse that far — including v3 messages, whose msgGlobalData
+// SEQUENCE sits where v1/v2c put the community. Never throws.
+[[nodiscard]] inline std::optional<QByteArrayView> peekCommunity(QByteArrayView datagram) noexcept {
+    constexpr std::uint32_t maxDepth = 16;
+    asn1::reader<asn1::ber> outer(asn1::buffer_view(datagram), maxDepth);
+    const auto msg = outer.next(); // Message ::= SEQUENCE
+    if (!msg || msg->tag != asn1::tags::sequence || !msg->constructed)
         return std::nullopt;
-    qint64 v = (std::to_integer<quint8>(c[0]) & 0x80) != 0 ? -1 : 0;
-    for (const std::byte b : c)
-        v = (v << 8) | std::to_integer<quint8>(b);
-    if (v < std::numeric_limits<qint32>::min() || v > std::numeric_limits<qint32>::max())
+    asn1::reader<asn1::ber> fields(msg->content, maxDepth);
+    const auto version = fields.next(); // INTEGER version
+    if (!version || version->tag != asn1::tags::integer || version->constructed)
         return std::nullopt;
-    return static_cast<qint32>(v);
+    // Constructed OCTET STRINGs are segmented; a view over the raw contents
+    // would compare TLV framing, not the community — reject those here.
+    const auto community = fields.next();
+    if (!community || community->tag != asn1::tags::octet_string || community->constructed)
+        return std::nullopt;
+    return QByteArrayView(reinterpret_cast<const char *>(community->content.data()),
+                          static_cast<qsizetype>(community->content.size()));
+}
+
+// v3 sibling of peekRequestId: extracts msgGlobalData.msgID (RFC 3412 §6.2)
+// with the same shallow-walk contract — zero alloc, never throws, nullopt
+// for non-v3 messages (version octet != 3) and for garbage. msgID is the
+// correct v3 correlation key: it is always plaintext, while the request-id
+// inside ScopedPduData may be encrypted under authPriv.
+[[nodiscard]] inline std::optional<qint32> peekMsgId(QByteArrayView datagram) noexcept {
+    constexpr std::uint32_t maxDepth = 16;
+    asn1::reader<asn1::ber> outer(asn1::buffer_view(datagram), maxDepth);
+    const auto msg = outer.next(); // SNMPv3Message ::= SEQUENCE
+    if (!msg || msg->tag != asn1::tags::sequence || !msg->constructed)
+        return std::nullopt;
+    asn1::reader<asn1::ber> fields(msg->content, maxDepth);
+    if (detail::peekInt32(fields.next()) != 3) // msgVersion must be 3
+        return std::nullopt;
+    const auto globalData = fields.next(); // HeaderData ::= SEQUENCE
+    if (!globalData || globalData->tag != asn1::tags::sequence || !globalData->constructed)
+        return std::nullopt;
+    asn1::reader<asn1::ber> header(globalData->content, maxDepth);
+    return detail::peekInt32(header.next()); // msgID INTEGER (0..2147483647)
 }
 
 } // namespace qsnmp

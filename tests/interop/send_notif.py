@@ -23,6 +23,8 @@ import sys
 
 from pysnmp.hlapi.v1arch.asyncio import (
     CommunityData,
+    ObjectIdentity,
+    ObjectType,
     SnmpDispatcher,
     UdpTransportTarget,
     send_notification,
@@ -42,14 +44,20 @@ async def run(args) -> int:
         (args.host, args.port), timeout=args.timeout, retries=0
     )
     try:
+        # Varbinds are wrapped in ObjectType/ObjectIdentity: pysnmp 7.1.27's
+        # v1arch send_notification crashes with UnboundLocalError on plain
+        # (oid, value) tuples (inputVarBinds only assigned on the lookupMib
+        # branch, ntforg.py:231) — see compliance.md Appendix A.4.
         error_indication, error_status, error_index, _ = await send_notification(
             dispatcher,
             auth,
             target,
             args.type,
-            (SYS_UPTIME_0, rfc1902.TimeTicks(123456)),
-            (SNMP_TRAP_OID_0, rfc1902.ObjectIdentifier(TRAP_OID)),
-            (PAYLOAD_OID, rfc1902.OctetString("notif-payload")),
+            ObjectType(ObjectIdentity(SYS_UPTIME_0), rfc1902.TimeTicks(123456)),
+            ObjectType(ObjectIdentity(SNMP_TRAP_OID_0),
+                       rfc1902.ObjectIdentifier(TRAP_OID)),
+            ObjectType(ObjectIdentity(PAYLOAD_OID),
+                       rfc1902.OctetString("notif-payload")),
         )
     finally:
         dispatcher.transport_dispatcher.close_dispatcher()

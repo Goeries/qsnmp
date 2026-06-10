@@ -108,10 +108,34 @@ pre-auth correlation — msgID lives at a fixed shallow position, same technique
 - Priv round-trips + cross-decrypt with pysnmp; DES only when the legacy
   provider loads.
 
-## Open questions for implementation review (not blockers now)
-1. Separate `V3Message` vs `Message` extension (current lean: separate).
-2. Where the USM user database/timeliness cache lives — codec exposes pure
-   functions (derive/localize/mac/encrypt); state belongs to session (manager,
-   #4) and engine (agent, #5). Needs a joint API sketch with both owners.
-3. peekMsgId for v3 transport correlation — confirm with manager whether the
-   existing transport correlator needs it pre-auth.
+## Resolved decisions (team-lead ruling + #6↔#12 co-design with manager)
+1. **Separate `qsnmp::V3Message`** — the v3 envelope shares nothing structural
+   with the v1/v2c wrapper except the PDU CHOICE (reused inside ScopedPDU);
+   transport/session dispatch on the version octet.
+2. **Codec stays pure; USM state lives in the flow layer** — codec exposes
+   functions of (bytes, keys, context-snapshot) → expected<...> with no
+   stored state and no I/O (testable against the KAT file alone). Manager's
+   `QSnmpSession` holds the non-authoritative per-target context (engineID
+   cache, boots/time sync, localized-key cache); the Agent holds the
+   authoritative one. Joint UsmContext sketch happens in #12.
+3. **Split primitives, not a one-shot decode** (team-lead concurs): envelope
+   encode/decode (no crypto) / sign / verify / encryptScopedPdu /
+   decryptScopedPdu as separate pure functions — RFC 3414 §3.2 is inherently
+   staged (parse envelope → look up user by engineID+name → verify → decrypt
+   → parse ScopedPDU) and each stage's failure maps to a different usmStats
+   Report; a one-shot would need a user-lookup callback baked into the codec.
+   A thin convenience wrapper may come later if it earns its keep. Digest
+   placement, IV construction and salt management stay INSIDE sign/encrypt —
+   callers never touch offsets or IVs (manager requirement).
+4. **`peekMsgId` — DELIVERED** (qsnmp/message.hpp, alongside peekRequestId
+   and peekCommunity): shallow walk to msgGlobalData.msgID, version-3 gated,
+   same zero-alloc/never-throws contract. msgID is the correct v3 correlation
+   key — always plaintext, while the request-id inside ScopedPduData may be
+   encrypted. Hand-built discovery-probe vector validated against pysnmp's
+   SNMPv3Message schema decode.
+5. **usmStats constants** (to ship with #6): the six RFC 3414 §5 counters
+   (usmStatsUnsupportedSecLevels 1.3.6.1.6.3.15.1.1.1 … usmStatsDecryptionErrors
+   …1.6) as named Oid constants plus a `usmStatFromOid()` lookup so the flow
+   layer's Report-PDU mapping has no magic numbers.
+6. **msgMaxSize** is carried verbatim by the codec (range-checked 484..2^31-1
+   in validate()); negotiation `min(ours, theirs)` is flow-layer policy.

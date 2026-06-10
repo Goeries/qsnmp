@@ -446,6 +446,49 @@ private slots:
         QCOMPARE(peekRequestId(noise), std::nullopt);
     }
 
+    void peekCommunityExtractsView() {
+        const auto pub =
+            hexToBytes("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
+        const auto priv = hexToBytes("3032020100040770726976617465a0240203fe1dc00201000201003017301506"
+                                     "0d2b06010201041401010a00000140040a000001");
+        QCOMPARE(peekCommunity(pub).value(), QByteArrayView("public"));
+        QCOMPARE(peekCommunity(priv).value(), QByteArrayView("private"));
+
+        // The result is a zero-copy view INTO the datagram.
+        const auto view = peekCommunity(pub).value();
+        QVERIFY(view.data() >= pub.constData() && view.data() < pub.constData() + pub.size());
+
+        // Garbage, truncations, and v3 framing yield nullopt.
+        for (qsizetype len = 0; len < 13; ++len) // any cut before the community ends
+            QCOMPARE(peekCommunity(pub.left(len)), std::nullopt);
+        QCOMPARE(peekCommunity(hexToBytes("0500")), std::nullopt);
+        QCOMPARE(peekCommunity(hexToBytes("300e0201033009020100020100020103")), std::nullopt);
+    }
+
+    void peekMsgIdReadsV3Header() {
+        // Hand-built v3 discovery probe (noAuthNoPriv, reportable), validated
+        // against pysnmp's SNMPv3Message schema decode: msgID 0x210d4b7a,
+        // msgMaxSize 65507, flags 04, security model 3.
+        const auto v3 = hexToBytes("303e020103"
+                                   "30110204210d4b7a020300ffe3040104020103"
+                                   "0410300e0400020100020100040004000400"
+                                   "301404000400a00e02040a0b0c0d0201000201003000");
+        QCOMPARE(peekMsgId(v3).value(), qint32(0x210d4b7a));
+
+        // The v1/v2c peeks refuse the v3 envelope, and vice versa.
+        QCOMPARE(peekRequestId(v3), std::nullopt);
+        QCOMPARE(peekCommunity(v3), std::nullopt);
+        const auto v2c =
+            hexToBytes("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
+        QCOMPARE(peekMsgId(v2c), std::nullopt); // version 1, not 3
+
+        // Truncations and garbage: never throw, always nullopt.
+        for (qsizetype len = 0; len < v3.size(); ++len)
+            QCOMPARE(peekMsgId(v3.left(len)), std::nullopt);
+        QCOMPARE(peekMsgId(QByteArray()), std::nullopt);
+        QCOMPARE(peekMsgId(hexToBytes("300502010304")), std::nullopt); // truncated header data
+    }
+
     void peekRequestIdToleratesSloppySenders() {
         // pyasn1-style non-minimal INT32_MIN (5 octets) — the full decode
         // rejects this datagram, but the peek still correlates it.

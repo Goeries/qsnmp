@@ -32,36 +32,9 @@
 
 namespace qsnmp {
 
-// peekRequestId for transport correlation now lives in the codec layer
-// (qsnmp/message.hpp, included above) — same signature and semantics as the
-// interim version that briefly lived here.
-
-// ------------------------------------------------------------------
-// peekCommunity — shallow community extraction for the response filter
-// ------------------------------------------------------------------
-//
-// Same TLV walk as peekRequestId, stopping at the community field. Returns
-// a view INTO `datagram` (valid only while the datagram bytes live); the
-// session's transport ResponseFilter compares it against the configured
-// community to discard unauthenticated injections without consuming the
-// pending request (RFC 1157 §4.1.1). Returns nullopt for anything that
-// does not parse that far. Never throws.
-[[nodiscard]] inline std::optional<QByteArrayView> peekCommunity(QByteArrayView datagram) noexcept {
-    constexpr std::uint32_t maxDepth = 16;
-    asn1::reader<asn1::ber> outer(asn1::buffer_view(datagram), maxDepth);
-    const auto msg = outer.next(); // Message ::= SEQUENCE
-    if (!msg || msg->tag != asn1::tags::sequence || !msg->constructed)
-        return std::nullopt;
-    asn1::reader<asn1::ber> fields(msg->content, maxDepth);
-    const auto version = fields.next(); // INTEGER version
-    if (!version || version->tag != asn1::tags::integer || version->constructed)
-        return std::nullopt;
-    const auto community = fields.next(); // OCTET STRING community
-    if (!community || community->tag != asn1::tags::octet_string || community->constructed)
-        return std::nullopt;
-    return QByteArrayView(reinterpret_cast<const char *>(community->content.data()),
-                          static_cast<qsizetype>(community->content.size()));
-}
+// The shallow-peek family (peekRequestId, peekCommunity, peekMsgId) lives in
+// the codec layer (qsnmp/message.hpp, included above) — same signatures and
+// semantics as the interim versions that briefly lived here.
 
 // ------------------------------------------------------------------
 // QSnmpError

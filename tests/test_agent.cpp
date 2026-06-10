@@ -32,8 +32,8 @@ using qsnmp::QSnmpMibRegistry;
 using qsnmp::QSnmpNotifyError;
 using qsnmp::QSnmpRetryPolicy;
 using qsnmp::QSnmpSystemGroup;
-using qsnmp::QSnmpTrapTarget;
 using qsnmp::QSnmpTransport;
+using qsnmp::QSnmpTrapTarget;
 using qsnmp::TrapPduV1;
 using qsnmp::Value;
 using qsnmp::VarBind;
@@ -271,9 +271,8 @@ private slots:
                                  co_await QtCoroutine::sleep(10ms); // genuinely suspends
                                  co_return Value::timeTicks(777);
                              }));
-        auto resp = f.manager.exchange(
-            f.agent,
-            makeRequest(PduType::GetRequest, Version::V2c, names({"1.3.6.1.4.1.4242.3.0", "1.3.6.1.4.1.4242.4.0"})));
+        auto resp = f.manager.exchange(f.agent, makeRequest(PduType::GetRequest, Version::V2c,
+                                                            names({"1.3.6.1.4.1.4242.3.0", "1.3.6.1.4.1.4242.4.0"})));
         QVERIFY(resp.has_value());
         QCOMPARE(pduOf(*resp).varbinds[0].value.gauge32(), 42U);
         QCOMPARE(pduOf(*resp).varbinds[1].value.timeTicks(), 777U);
@@ -283,14 +282,13 @@ private slots:
         Fixture f;
         f.agent.mib().insert(oid("1.3.6.1.4.1.4242.3.0"),
                              QSnmpMibRegistry::SyncReader([]() -> Value { throw std::runtime_error("boom"); }));
-        auto resp = f.manager.exchange(
-            f.agent,
-            makeRequest(PduType::GetRequest, Version::V2c, names({"1.3.6.1.2.1.1.1.0", "1.3.6.1.4.1.4242.3.0"})));
+        auto resp = f.manager.exchange(f.agent, makeRequest(PduType::GetRequest, Version::V2c,
+                                                            names({"1.3.6.1.2.1.1.1.0", "1.3.6.1.4.1.4242.3.0"})));
         QVERIFY(resp.has_value());
         const Pdu & pdu = pduOf(*resp);
         QCOMPARE(pdu.errorStatus, ErrorStatus::GenErr);
-        QCOMPARE(pdu.errorIndex, 2);                                // 1-based failed binding
-        QCOMPARE(pdu.varbinds[1].value.type(), Value::Type::Null);  // request list echoed
+        QCOMPARE(pdu.errorIndex, 2);                               // 1-based failed binding
+        QCOMPARE(pdu.varbinds[1].value.type(), Value::Type::Null); // request list echoed
     }
 
     // ---- v2c GetNextRequest --------------------------------------
@@ -449,8 +447,7 @@ private slots:
             return true;
         };
         f.agent.mib().insert(oid("1.3.6.1.4.1.4242.5.0"),
-                             QSnmpMibRegistry::SyncReader([&committed] { return Value::integer(committed); }),
-                             handler);
+                             QSnmpMibRegistry::SyncReader([&committed] { return Value::integer(committed); }), handler);
 
         auto resp = f.manager.exchange(f.agent, makeSet("1.3.6.1.4.1.4242.5.0", Value::integer(55)));
         QVERIFY(resp.has_value());
@@ -572,8 +569,8 @@ private slots:
         config.maxMessageSize = qsnmp::minimumMessageSize;
         Fixture f(config);
         f.agent.mib().insert(oid("1.3.6.1.4.1.4242.8.0"), Value::octetString(QByteArray(600, 'x')));
-        auto resp = f.manager.exchange(f.agent,
-                                       makeRequest(PduType::GetRequest, Version::V1, names({"1.3.6.1.4.1.4242.8.0"})));
+        auto resp =
+            f.manager.exchange(f.agent, makeRequest(PduType::GetRequest, Version::V1, names({"1.3.6.1.4.1.4242.8.0"})));
         QVERIFY(resp.has_value());
         QCOMPARE(resp->version, Version::V1);
         QCOMPARE(pduOf(*resp).errorStatus, ErrorStatus::TooBig);
@@ -591,14 +588,14 @@ private slots:
         const Pdu & pdu = pduOf(*resp);
         QCOMPARE(pdu.errorStatus, ErrorStatus::NoSuchName);
         QCOMPARE(pdu.errorIndex, 2);
-        QCOMPARE(pdu.varbinds.size(), 2);                           // original list echoed...
-        QCOMPARE(pdu.varbinds[0].value.type(), Value::Type::Null);  // ...without values
+        QCOMPARE(pdu.varbinds.size(), 2);                          // original list echoed...
+        QCOMPARE(pdu.varbinds[0].value.type(), Value::Type::Null); // ...without values
     }
 
     void v1GetCounter64IsNoSuchName() { // RFC 3584 §4.2.2.1
         Fixture f;
-        auto resp = f.manager.exchange(f.agent,
-                                       makeRequest(PduType::GetRequest, Version::V1, names({"1.3.6.1.4.1.4242.1.0"})));
+        auto resp =
+            f.manager.exchange(f.agent, makeRequest(PduType::GetRequest, Version::V1, names({"1.3.6.1.4.1.4242.1.0"})));
         QVERIFY(resp.has_value());
         QCOMPARE(pduOf(*resp).errorStatus, ErrorStatus::NoSuchName);
         QCOMPARE(pduOf(*resp).errorIndex, 1);
@@ -612,8 +609,8 @@ private slots:
         QVERIFY(resp.has_value());
         QCOMPARE(pduOf(*resp).varbinds[0].oid, oid("1.3.6.1.4.1.4242.1.0"));
         // ...v1 walks straight past it to the writable Integer
-        resp = f.manager.exchange(
-            f.agent, makeRequest(PduType::GetNextRequest, Version::V1, names({"1.3.6.1.2.1.2.2.1.10.2"})));
+        resp = f.manager.exchange(f.agent,
+                                  makeRequest(PduType::GetNextRequest, Version::V1, names({"1.3.6.1.2.1.2.2.1.10.2"})));
         QVERIFY(resp.has_value());
         QCOMPARE(pduOf(*resp).errorStatus, ErrorStatus::NoError);
         QCOMPARE(pduOf(*resp).varbinds[0].oid, oid("1.3.6.1.4.1.4242.2.0"));
@@ -695,9 +692,9 @@ private slots:
         Fixture f;
         // a v1 Set whose value is Counter64 is ill-formed and must not be
         // answered: encode legally as v2c, then splice the version byte
-        auto request = makeRequest(PduType::SetRequest, Version::V2c,
-                                   {VarBind{oid("1.3.6.1.4.1.4242.2.0"), Value::counter64(1)}},
-                                   QByteArrayLiteral("private"));
+        auto request =
+            makeRequest(PduType::SetRequest, Version::V2c, {VarBind{oid("1.3.6.1.4.1.4242.2.0"), Value::counter64(1)}},
+                        QByteArrayLiteral("private"));
         std::get<Pdu>(request.pdu).requestId = 99;
         const auto encoded = request.encode();
         QVERIFY(encoded.has_value());
@@ -756,10 +753,9 @@ private slots:
         sys.location = "rack 7";
         f.agent.enableSystemGroup(sys);
 
-        auto resp = f.manager.exchange(
-            f.agent,
-            makeRequest(PduType::GetRequest, Version::V2c,
-                        names({"1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.2.0", "1.3.6.1.2.1.1.3.0", "1.3.6.1.2.1.1.5.0"})));
+        auto resp = f.manager.exchange(f.agent, makeRequest(PduType::GetRequest, Version::V2c,
+                                                            names({"1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.2.0",
+                                                                   "1.3.6.1.2.1.1.3.0", "1.3.6.1.2.1.1.5.0"})));
         QVERIFY(resp.has_value());
         const Pdu & pdu = pduOf(*resp);
         QCOMPARE(pdu.errorStatus, ErrorStatus::NoError);
@@ -897,9 +893,9 @@ private slots:
             co_return acked;
         }(receiver);
 
-        auto inform = f.agent.sendInform(receiver.target(Version::V2c), oid("1.3.6.1.4.1.4242.0.1"),
-                                         {VarBind{oid("1.3.6.1.4.1.4242.2.0"), Value::integer(7)}},
-                                         QSnmpRetryPolicy{500ms, 0});
+        auto inform =
+            f.agent.sendInform(receiver.target(Version::V2c), oid("1.3.6.1.4.1.4242.0.1"),
+                               {VarBind{oid("1.3.6.1.4.1.4242.2.0"), Value::integer(7)}}, QSnmpRetryPolicy{500ms, 0});
         const auto result = waitFor(inform);
         QVERIFY(result.has_value());
         QCOMPARE(waitFor(ackTask), 1);

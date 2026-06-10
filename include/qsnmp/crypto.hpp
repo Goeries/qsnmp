@@ -71,9 +71,8 @@ inline CipherStatus probeCipher(const char * name, const char * unavailableHint)
 
 // CFB128-AES-128 (RFC 3826, usmAesCfb128Protocol) — default provider.
 inline CipherStatus aes128CfbStatus() {
-    return detail::probeCipher("AES-128-CFB",
-                               "AES-128-CFB unavailable: OpenSSL default provider failed to supply it "
-                               "(broken or stripped-down OpenSSL installation?)");
+    return detail::probeCipher("AES-128-CFB", "AES-128-CFB unavailable: OpenSSL default provider failed to supply it "
+                                              "(broken or stripped-down OpenSSL installation?)");
 }
 
 // CBC-DES (RFC 3414 §8, usmDESPrivProtocol) — needs the legacy provider.

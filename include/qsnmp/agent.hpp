@@ -254,18 +254,18 @@ struct QSnmpTrapTarget {
 // Convenience MIB-II system group (enableSystemGroup): sysContact, sysName
 // and sysLocation are registered writable (read-write in RFC 3418).
 struct QSnmpSystemGroup {
-    QByteArray descr;  // sysDescr.0
-    Oid objectId;      // sysObjectID.0 (empty -> 1.3.6.1.4.1)
+    QByteArray descr; // sysDescr.0
+    Oid objectId;     // sysObjectID.0 (empty -> 1.3.6.1.4.1)
     QByteArray contact;
     QByteArray name;
     QByteArray location;
 };
 
 struct QSnmpAgentStats {
-    quint64 received = 0;     // datagrams handed to the engine
-    quint64 responded = 0;    // responses transmitted (includes tooBig)
-    quint64 silentDrops = 0;  // RFC discard cases: undecodable, ill-formed,
-                              // non-request PDUs, unencodable responses
+    quint64 received = 0;               // datagrams handed to the engine
+    quint64 responded = 0;              // responses transmitted (includes tooBig)
+    quint64 silentDrops = 0;            // RFC discard cases: undecodable, ill-formed,
+                                        // non-request PDUs, unencodable responses
     quint64 authenticationFailures = 0; // unknown community
     quint64 tooBigResponses = 0;
     quint64 trapsSent = 0;
@@ -456,10 +456,8 @@ public:
         auto ack = Message::decode(*response);
         const Pdu * ackPdu = ack ? std::get_if<Pdu>(&ack->pdu) : nullptr;
         if (!ackPdu || ackPdu->type != PduType::Response)
-            co_return std::unexpected(Err{Err::Kind::MalformedResponse,
-                                          QStringLiteral("inform acknowledgment is not a Response-PDU"),
-                                          {},
-                                          {}});
+            co_return std::unexpected(Err{
+                Err::Kind::MalformedResponse, QStringLiteral("inform acknowledgment is not a Response-PDU"), {}, {}});
         if (ackPdu->errorStatus != ErrorStatus::NoError)
             co_return std::unexpected(Err{Err::Kind::RemoteError,
                                           QStringLiteral("inform receiver answered with error-status %1")
@@ -714,9 +712,8 @@ private:
 
     // Resolves a registration's value. nullopt -> genErr at that binding
     // (reader threw, or a coroutine reader exceeded readerTimeout).
-    QtCoroutine::QTask<std::optional<Value>> readSource(std::variant<Value, QSnmpMibRegistry::SyncReader,
-                                                                     QSnmpMibRegistry::AsyncReader>
-                                                            source) {
+    QtCoroutine::QTask<std::optional<Value>>
+    readSource(std::variant<Value, QSnmpMibRegistry::SyncReader, QSnmpMibRegistry::AsyncReader> source) {
         try {
             if (auto * v = std::get_if<Value>(&source))
                 co_return std::move(*v);
@@ -1084,11 +1081,11 @@ private:
         if (!encoded)
             return std::unexpected(Err{Err::Kind::EncodeFailed, encoded.error().text(), {}, {}});
         if ((*transport)->listener().send(*encoded, to) < 0)
-            return std::unexpected(Err{Err::Kind::SendFailed,
-                                       QStringLiteral("send to %1 failed: %2")
-                                           .arg(to.toString(), (*transport)->listener().errorString()),
-                                       {},
-                                       {}});
+            return std::unexpected(
+                Err{Err::Kind::SendFailed,
+                    QStringLiteral("send to %1 failed: %2").arg(to.toString(), (*transport)->listener().errorString()),
+                    {},
+                    {}});
         ++m_stats.trapsSent;
         return {};
     }
