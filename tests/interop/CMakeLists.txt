@@ -14,3 +14,5 @@ endfunction()
 
 qsnmp_add_interop_test(test_interop_codec)
 qsnmp_add_interop_test(test_interop_manager)
+qsnmp_add_interop_test(test_interop_agent)
+qsnmp_add_interop_test(test_interop_notifications)

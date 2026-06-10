@@ -31,7 +31,7 @@ them.
 
 | ID | Interpretation | Basis | Notes |
 |----|----------------|-------|-------|
-| RAT-1 | GET-miss classification: respond **noSuchInstance** if the request OID is a strict prefix of a registered instance (e.g. `sysDescr` asked without `.0`) OR a registered instance is a strict prefix of the request (e.g. `sysDescr.0.5`); **noSuchObject** otherwise | RFC 3416 §4.2.1(2)/(3) is phrased over "potential variable prefixes", unknowable to an instance-only registry | Matches net-snmp's observable "No Such Instance" behavior. **pysnmp 7.1.27 disagrees AND is itself non-compliant here** (wire-verified: noAccess(6)/genErr(5) error-status instead of exceptions — see Appendix A.2), so GET-miss tests run qsnmp-agent-side only |
+| RAT-1 | GET-miss classification: respond **noSuchInstance** if the request OID is a strict prefix of a registered instance (e.g. `sysDescr` asked without `.0`) OR a registered instance is a strict prefix of the request (e.g. `sysDescr.0.5`); **noSuchObject** otherwise | RFC 3416 §4.2.1(2)/(3) is phrased over "potential variable prefixes", unknowable to an instance-only registry | ✔ VERIFIED qsnmp-agent-side: test_interop_agent getMissClassification (all four shapes, asserted through a live pysnmp manager). Matches net-snmp's observable "No Such Instance" behavior. **pysnmp 7.1.27 disagrees AND is itself non-compliant here** (wire-verified: noAccess(6)/genErr(5) — Appendix A.2) |
 | RAT-2 | GetBulk responses NEVER carry tooBig: bindings are trimmed to fit maxMessageSize, possibly to zero, with noError. tooBig exists only for Get/GetNext/Set responses, which carry EMPTY variable-bindings with the request-id echoed and error-index 0 | RFC 3416 §4.2.3(1) (bulk trim rule); §4.2.1 (tooBig re-format rule) | See V2-BULK-4, V2-GET-6 |
 | RAT-3 | v1 agent semantics: readOnly(4) is NEVER generated; v1 error responses echo the original varbind list unchanged; Counter64 is invisible to v1 (skip on GetNext, noSuchName on Get, silent drop of v1 packets carrying Counter64 values, snmpInASNParseErrs) | RFC 1157 §4.1.1 (readOnly absent from §4.1.x procedures); RFC 3584 §4.2.2.1/§4.2.2.2 | See CX-2..CX-8, RB-7 |
 
@@ -92,18 +92,18 @@ them.
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| V2-GET-1 | Exact name match → value returned in same position | 3416 §4.2.1 (1) | ☐ | |
-| V2-GET-2 | No matching object prefix → noSuchObject exception (per var-bind, error-status stays 0) | 3416 §4.2.1 (2) | ☐ | classification per RAT-1; qsnmp-agent-side test only (pysnmp deviant, Appendix A.2) |
-| V2-GET-3 | Object exists, instance doesn't → noSuchInstance exception | 3416 §4.2.1 (3) | ☐ | classification per RAT-1; qsnmp-agent-side test only |
-| V2-GET-4 | Other failure → genErr with error-index of failing var-bind | 3416 §4.2.1 | ☐ | |
-| V2-GET-5 | Success → error-status noError, error-index 0 | 3416 §4.2.1 | ☐ | |
+| V2-GET-1 | Exact name match → value returned in same position | 3416 §4.2.1 (1) | ✔ | test_interop_agent getAllTypes (v1+v2c, every type, positions + names asserted) |
+| V2-GET-2 | No matching object prefix → noSuchObject exception (per var-bind, error-status stays 0) | 3416 §4.2.1 (2) | ✔ | test_interop_agent getMissClassification per RAT-1; noError asserted |
+| V2-GET-3 | Object exists, instance doesn't → noSuchInstance exception | 3416 §4.2.1 (3) | ✔ | test_interop_agent getMissClassification (both prefix shapes) |
+| V2-GET-4 | Other failure → genErr with error-index of failing var-bind | 3416 §4.2.1 | ☐ | needs a failing MIB reader (readerTimeout genErr path) — task #8 |
+| V2-GET-5 | Success → error-status noError, error-index 0 | 3416 §4.2.1 | ✔ | test_interop_agent getAllTypes |
 | V2-GET-6 | Response too big for local constraint or originator max → alternate Response: same request-id, tooBig, error-index 0, EMPTY var-bind list; if even that doesn't fit, silently drop (snmpSilentDrops) | 3416 §4.2.1 | ☐ | |
 
 ### 4b. SNMPv1 — RFC 1157 §4.1.2
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| V1-GET-1 | Name not available for get in MIB view → noSuchName, error-index = position, var-binds echoed unchanged | 1157 §4.1.2 (1) | ☐ | |
+| V1-GET-1 | Name not available for get in MIB view → noSuchName, error-index = position, var-binds echoed unchanged | 1157 §4.1.2 (1) | ✔ | test_interop_agent getMissV1 (three miss shapes); byte-exact echo assert pending corpus |
 | V1-GET-2 | Aggregate type (non-leaf) named → noSuchName | 1157 §4.1.2 (2) | ☐ | |
 | V1-GET-3 | Response exceeds local limit → tooBig, error-index 0, EMPTY var-binds | 1157 §4.1.2 (3) as modified by DEV-1 | ☐ | documented deviation from "identical form" — see DEV-1 |
 | V1-GET-4 | Other retrieval failure → genErr with index | 1157 §4.1.2 (4) | ☐ | |
@@ -113,8 +113,8 @@ them.
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| V2-NEXT-1 | Each var-bind → first lexicographic successor's name+value | 3416 §4.2.2 (1) | ☐ | |
-| V2-NEXT-2 | No successor → endOfMibView exception, name echoed from request | 3416 §4.2.2 (2) | ☐ | |
+| V2-NEXT-1 | Each var-bind → first lexicographic successor's name+value | 3416 §4.2.2 (1) | ✔ | test_interop_agent getNext + walks (scalar traversal); table column-wrap semantics pending a table-bearing MIB (task #8) |
+| V2-NEXT-2 | No successor → endOfMibView exception, name echoed from request | 3416 §4.2.2 (2) | ✔ | test_interop_agent getBulkEndOfMib + walk termination (both walk modes terminate at subtree end) |
 | V2-NEXT-3 | Other failure → genErr + index; success → noError/0 | 3416 §4.2.2 | ☐ | |
 | V2-NEXT-4 | tooBig fallback identical to V2-GET-6 | 3416 §4.2.2 | ☐ | |
 | V2-NEXT-5 | Table traversal: successor ordering is over names of ALL accessible variables (column wrap, table exit per example) | 3416 §4.2.2.1 | ☐ | walk interop test |
@@ -125,9 +125,9 @@ them.
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| V2-BULK-1 | N = min(non-repeaters, #varbinds); M = max-repetitions; R = max(#varbinds − N, 0); response has up to N + M·R var-binds | 3416 §4.2.3 | ☐ | |
-| V2-BULK-2 | First N var-binds: single getnext semantics (successor or endOfMibView) | 3416 §4.2.3 (1)(2) | ☐ | |
-| V2-BULK-3 | Repeaters: (N + (i−1)·R + r)-th response var-bind = i-th successor of request var-bind N+r; endOfMibView when exhausted, name = last successor or request name | 3416 §4.2.3 | ☐ | response ordering is row-major: one full pass over all R repeaters per iteration |
+| V2-BULK-1 | N = min(non-repeaters, #varbinds); M = max-repetitions; R = max(#varbinds − N, 0); response has up to N + M·R var-binds | 3416 §4.2.3 | ✔ | test_interop_agent getBulk (N=1, M=3, R=1 → 4 var-binds, positions asserted) + test_interop_manager getBulkV2c (pysnmp agent side) |
+| V2-BULK-2 | First N var-binds: single getnext semantics (successor or endOfMibView) | 3416 §4.2.3 (1)(2) | ✔ | test_interop_agent getBulk (non-repeater = successor of .1) |
+| V2-BULK-3 | Repeaters: (N + (i−1)·R + r)-th response var-bind = i-th successor of request var-bind N+r; endOfMibView when exhausted, name = last successor or request name | 3416 §4.2.3 | ✔ | single-repeater ordering asserted live; multi-repeater row-major interleave covered in test_agent units (agent-owned); corpus adds a multi-R case (task #8) |
 | V2-BULK-4 | Response may be truncated (whole var-binds only, from the end) to fit message-size constraints; truncation count unrelated to N/M/R | 3416 §4.2.3 (1) | ☐ | RAT-2 ratified: NO tooBig error for bulk size overflow, EVER — trim (possibly to zero bindings) with noError |
 | V2-BULK-5 | May truncate after iteration i if all var-binds of that iteration are endOfMibView | 3416 §4.2.3 (2) | ☐ | |
 | V2-BULK-6 | May terminate early under excessive processing time, but at least one repetition completed | 3416 §4.2.3 (3) | ☐ | |
@@ -142,8 +142,8 @@ them.
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
 | V2-SET-1 | Pre-check: if even a maximal-size Response wouldn't fit → tooBig alternate response, processing terminates BEFORE any validation | 3416 §4.2.5 | ☐ | |
-| V2-SET-2 | Validation order per var-bind (first failure wins): (1) noAccess (2) notWritable (3) wrongType (4) wrongLength (5) wrongEncoding (6) wrongValue (7) noCreation (8) inconsistentName (9) notWritable [exists, unmodifiable] (10) inconsistentValue (11) resourceUnavailable (12) genErr | 3416 §4.2.5 (1)–(12) | ☐ | exact error-status choice + ordering is the conformance test |
-| V2-SET-3 | All validations pass → commit phase; assignments are as-if-simultaneous | 3416 §4.2.5 | ☐ | |
+| V2-SET-2 | Validation order per var-bind (first failure wins): (1) noAccess (2) notWritable (3) wrongType (4) wrongLength (5) wrongEncoding (6) wrongValue (7) noCreation (8) inconsistentName (9) notWritable [exists, unmodifiable] (10) inconsistentValue (11) resourceUnavailable (12) genErr | 3416 §4.2.5 (1)–(12) | ☐ | partial ✔: steps (2)(3)(9) verified live — wrongType(7) on type mismatch, notWritable(17) on read-only and on missing (test_interop_agent setWrongTypeV2c/setReadOnlyV2c/setMissingV2c) — exactly the cases pysnmp's own agent fails (Appendix A.1); remaining steps need constraint-bearing objects (task #8) |
+| V2-SET-3 | All validations pass → commit phase; assignments are as-if-simultaneous | 3416 §4.2.5 | ✔ | test_interop_agent setAndGet (multi-varbind SET + read-back, v1+v2c) |
 | V2-SET-4 | Same variable named twice with different values → assignment implementation-specific (must not crash) | 3416 §4.2.5 | ☐ | |
 | V2-SET-5 | Commit failure → undo all other assignments, commitFailed + index | 3416 §4.2.5 | ☐ | |
 | V2-SET-6 | Undo impossible → undoFailed, error-index 0 | 3416 §4.2.5 | ☐ | last resort only |
@@ -153,36 +153,36 @@ them.
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| V1-SET-1 | Object not available for set in MIB view → noSuchName + index | 1157 §4.1.5 (1) | ☐ | |
-| V1-SET-2 | Type/length/value inconsistent → badValue + index | 1157 §4.1.5 (2) | ☐ | |
+| V1-SET-1 | Object not available for set in MIB view → noSuchName + index | 1157 §4.1.5 (1) | ✔ | test_interop_agent setReadOnlyV1 (via CX-7 mapping notWritable→noSuchName) |
+| V1-SET-2 | Type/length/value inconsistent → badValue + index | 1157 §4.1.5 (2) | ✔ | test_interop_agent setWrongTypeV1 (via CX-7 mapping wrongType→badValue) |
 | V1-SET-3 | tooBig per local limit; genErr otherwise; success → noError/0, as-if-simultaneous assignment | 1157 §4.1.5 (3)(4) | ☐ | |
 
 ## 8. Agent: notifications — RFC 3416 §4.2.6–4.2.7, RFC 1157 §4.1.6
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| NT-1 | SNMPv2-Trap var-binds: sysUpTime.0 first, snmpTrapOID.0 second, then OBJECTS-clause vars in order | 3416 §4.2.6 | ☐ | |
-| NT-2 | InformRequest var-binds: same first-two rule; sender expects a Response | 3416 §4.2.7 | ☐ | |
-| NT-3 | Inform receiver: deliver to application, reply with Response echoing request-id and var-binds, noError/0 (after tooBig pre-check as in V2-SET-1) | 3416 §4.2.7 | ☐ | Manager-side duty in qsnmp |
+| NT-1 | SNMPv2-Trap var-binds: sysUpTime.0 first, snmpTrapOID.0 second, then OBJECTS-clause vars in order | 3416 §4.2.6 | ✔ | test_interop_notifications agentSendsV2cTrap (pysnmp receiver confirms order + count) |
+| NT-2 | InformRequest var-binds: same first-two rule; sender expects a Response | 3416 §4.2.7 | ✔ | agentSendsInform (ack received and validated by qsnmp) + agentInformTimeoutSurfaces |
+| NT-3 | Inform receiver: deliver to application, reply with Response echoing request-id and var-binds, noError/0 (after tooBig pre-check as in V2-SET-1) | 3416 §4.2.7 | ✔ | listenerAcksInform: pysnmp's sender exits 0 only on ack — independently proves the QSnmpTrapListener acknowledgment; informsAcked()==1 |
 | NT-4 | v1 Trap-PDU fields populated per RFC 1157: enterprise, agent-addr, generic-trap(0–6), specific-trap, time-stamp, var-binds | 1157 §4.1.6 | ☐ | |
 | NT-5 | linkDown/linkUp traps carry ifIndex of affected interface as first var-bind | 1157 §4.1.6.3/4 | ☐ | n/a if qsnmp never originates these itself — API must allow it |
-| NT-6 | Must be able to generate authenticationFailure trap AND to suppress it via configuration | 1157 §4.1.6.5 | ☐ | suppression default recommended |
-| NT-7 | Traps are unconfirmed (no response ever sent); informs are confirmed | 3416 §4.2.6/7 | ☐ | |
+| NT-6 | Must be able to generate authenticationFailure trap AND to suppress it via configuration | 1157 §4.1.6.5 | ✔ | design: setAuthenticationFailureHandler hook (suppressed by default, caller opts in) — hook firing verified in test_interop_agent wrongCommunityDropped; sendTrap available to emit from the hook |
+| NT-7 | Traps are unconfirmed (no response ever sent); informs are confirmed | 3416 §4.2.6/7 | ✔ | sendTrap returns synchronously (fire-and-forget); informs await/validate the ack (test_interop_notifications, both directions) |
 
 ## 9. v1/v2c coexistence — RFC 3584 (BCP 74)
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
 | CX-1 | Manager MUST downgrade GetBulk → GetNext when sending via SNMPv1 (drop non-repeaters/max-repetitions, zero error fields) | 3584 §4.2.1 | ✔ | resolved as explicit API rejection: getBulk on a v1 session fails client-side with Kind::Mismatch and a citation, no datagram sent; walk() is the adapting API (getNext on v1, getBulk on v2c). Asserted in test_interop_manager getBulkOnV1Rejected + walk tests. Satisfies §4.2.1's intent (no GetBulk ever leaves on v1) with a clearer contract than silent downgrade |
-| CX-2 | Agent answering a v1 request MUST NOT return any Counter64 var-bind | 3584 §4.2.2.1 | ☐ | pysnmp reference behavior captured in harness selftest |
-| CX-3 | v1 Get naming a Counter64 instance → noSuchName + index | 3584 §4.2.2.1 | ✔ | manager-side vs pysnmp reference: test_interop_manager counter64V1NoSuchName; qsnmp-agent-side pending task #5 |
-| CX-4 | v1 GetNext skips Counter64 instances entirely (as if not in view); if nothing else remains → noSuchName | 3584 §4.2.2.1 | ✔ | manager-side vs pysnmp reference: walkV1SkipsCounter64 (9 of 10 instances, no Counter64); qsnmp-agent-side pending task #5 |
+| CX-2 | Agent answering a v1 request MUST NOT return any Counter64 var-bind | 3584 §4.2.2.1 | ✔ | qsnmp-agent-side: test_interop_agent counter64V1Get + walkV1SkipsCounter64 (no Counter64 in any v1 response) |
+| CX-3 | v1 Get naming a Counter64 instance → noSuchName + index | 3584 §4.2.2.1 | ✔ | BOTH sides: test_interop_manager counter64V1NoSuchName (pysnmp agent) + test_interop_agent counter64V1Get (qsnmp agent) |
+| CX-4 | v1 GetNext skips Counter64 instances entirely (as if not in view); if nothing else remains → noSuchName | 3584 §4.2.2.1 | ✔ | BOTH sides: walkV1SkipsCounter64 in test_interop_manager (pysnmp agent) and test_interop_agent (qsnmp agent, .7.0→.9.0 gap asserted) |
 | CX-5 | v1 request containing a Counter64 VALUE is ill-formed: discard, NO response, increment snmpInASNParseErrs | 3584 §4.2.2.1 | ☐ | robustness corpus case |
 | CX-6 | v1 response mapping: noSuchObject/noSuchInstance → noSuchName; endOfMibView → noSuchName; error-index = position of exception var-bind; request var-bind list echoed verbatim | 3584 §4.2.2.2, §4.2.2.3/4 | ☐ | |
-| CX-7 | v2→v1 error-status mapping table: wrongValue/wrongEncoding/wrongType/wrongLength/inconsistentValue → badValue; noAccess/notWritable/noCreation/inconsistentName/authorizationError → noSuchName; resourceUnavailable/commitFailed/undoFailed → genErr; noError/tooBig/genErr unchanged | 3584 §4.4 | ☐ | |
+| CX-7 | v2→v1 error-status mapping table: wrongValue/wrongEncoding/wrongType/wrongLength/inconsistentValue → badValue; noAccess/notWritable/noCreation/inconsistentName/authorizationError → noSuchName; resourceUnavailable/commitFailed/undoFailed → genErr; noError/tooBig/genErr unchanged | 3584 §4.4 | ✔ | wrongType→badValue and notWritable→noSuchName verified live (test_interop_agent setWrongTypeV1/setReadOnlyV1); full-table unit coverage in agent tests (test_agent, codec/agent-owned) |
 | CX-8 | v1 error responses (any non-noError status): var-bind list of response = var-bind list of request, exactly | 3584 §4.2.2.3–5; 1157 §4.1 | ☐ | |
-| CX-9 | v1→v2 notification translation: sysUpTime ← time-stamp; snmpTrapOID per generic-trap table (standard traps 1.3.6.1.6.3.1.1.5.1–6) or enterprise.0.specific for enterpriseSpecific(6) | 3584 §3.1 | ☐ | |
-| CX-10 | v2→v1 notification translation: enterprise/agent-addr/generic-trap/specific-trap/time-stamp derivation rules; Counter64 in var-binds ⇒ cannot translate, do not send via v1 | 3584 §3.2 | ☐ | |
+| CX-9 | v1→v2 notification translation: sysUpTime ← time-stamp; snmpTrapOID per generic-trap table (standard traps 1.3.6.1.6.3.1.1.5.1–6) or enterprise.0.specific for enterpriseSpecific(6) | 3584 §3.1 | ✔ | listenerReceivesV1Trap: enterprise.0.specific synthesis asserted against a real pysnmp-originated v1 trap; standard-trap table covered in test_agent units |
+| CX-10 | v2→v1 notification translation: enterprise/agent-addr/generic-trap/specific-trap/time-stamp derivation rules; Counter64 in var-binds ⇒ cannot translate, do not send via v1 | 3584 §3.2 | ✔ | agentSendsV1TranslatedTrap: §3.2(qsnmp)→wire→§3.1(pysnmp) round-trip reconstructs the original trap OID losslessly; Counter64 → InvalidArgument, nothing sent (agentV1TrapWithCounter64Rejected) |
 | CX-11 | v1 error codes not used in v2c responses (except proxy); v2c exceptions never in v1 responses | 3584 §4.2.2 | ☐ | |
 
 ## 10. Robustness — malformed datagram behavior (task #8 corpus)
@@ -196,7 +196,7 @@ allocate unboundedly, or send a response to an undecodable message.**
 |----|-------------|------|--------|-------|
 | RB-1 | Undecodable Message (truncated TLV, garbage, bad tag, length overrun) → silent discard, no response, count snmpInASNParseErrs | 1157 §4.1 step 1 | ☐ | corpus: truncation at every byte offset of a valid message |
 | RB-2 | Unknown/unsupported version → silent discard (snmpInBadVersions) | 1157 §4.1 step 2 | ☐ | corpus: version 2, 3 (when v3 absent), 99, negative, huge |
-| RB-3 | Unknown community → discard, optionally authenticationFailure trap, never an error response (snmpInBadCommunityNames) | 1157 §4.1 step 3 | ☐ | verified pysnmp drops silently (selftest "wrong community times out") |
+| RB-3 | Unknown community → discard, optionally authenticationFailure trap, never an error response (snmpInBadCommunityNames) | 1157 §4.1 step 3 | ✔ | qsnmp agent: test_interop_agent wrongCommunityDropped (manager times out, stats().authenticationFailures increments, NT-6 hook fires, no response sent); pysnmp same (selftest) |
 | RB-4 | PDU layer parse failure after Message parse OK → silent discard | 1157 §4.1 step 4 | ☐ | corpus: valid wrapper, corrupt PDU body |
 | RB-5 | Huge/absurd BER lengths (e.g. 0x84 FF FF FF FF), nesting depth bombs, indefinite length (forbidden in BER for SNMP primitives per definite-length serialization) → bounded-memory rejection | 3417 §3.1 | ☐ | reuse asn1 fuzz corpus approach; deterministic with g++-14 |
 | RB-6 | Oversized OIDs (>128 subids, subid > 2^32−1), oversized OCTET STRING (>65535 in ObjectSyntax) → parse error path, no crash | 3416 §3, §4.1 | ☐ | |
@@ -272,6 +272,19 @@ qsnmp against these:
    (report to team-lead; never a local patch). KAT vectors:
    `/tmp/qsnmp-kat-vectors.txt` (generator `/tmp/qsnmp-kat-gen.py`).
 
+4. **pysnmp 7.1.27 v1arch `send_notification` defects** (both found while
+   building the notification fixtures, 2026-06-10):
+   - Plain `(oid, value)` tuple var-binds crash with `UnboundLocalError:
+     inputVarBinds` (ntforg.py:231 — the variable is only assigned on the
+     lookupMib branch). Workaround used by `send_notif.py`: wrap every
+     var-bind in `ObjectType(ObjectIdentity(...), value)`.
+   - An inform whose acknowledgment never arrives HANGS FOREVER despite
+     `timeout=1, retries=0` (the v1arch future is never resolved on
+     timeout). Harness consequence: never rely on pysnmp's own inform
+     timeout — every sender invocation is bounded externally
+     (`runPython` kills at its deadline). The flip side is useful: a
+     `send_notif.py --type inform` exit code 0 is PROOF the ack arrived.
+
 (More entries will be added as the interop matrix grows.)
 
 ## Appendix B — verification map
@@ -289,12 +302,23 @@ Interop suite (task #7), `tests/interop/`, CTest label "interop":
   (getbulk + getnext modes) / Counter64 v1-vs-v2c divergence / GET-miss
   divergence / getBulk-on-v1 API rejection / wrong-community timeout,
   over v1 AND v2c. 18 rows.
+- `test_interop_agent` — qsnmp Agent (in-process, ephemeral loopback)
+  driven by a live pysnmp manager (`manager.py` via the event-loop-aware
+  `runPython`): the conformance-truth suite for rows pysnmp's own agent
+  cannot referee — RAT-1 classification, wrongType(7)/notWritable(17),
+  CX-7 v1 mappings, Counter64 invisibility, getbulk shape, silent
+  community drop + auth hook. 22 rows over v1+v2c.
+- `test_interop_notifications` — both directions: QSnmpAgent
+  sendTrap/sendInform → pysnmp receiver (`notif_receiver.py`), incl. the
+  lossless §3.2→§3.1 v1-trap round-trip and Counter64-in-v1 rejection;
+  pysnmp `send_notif.py` → QSnmpTrapListener (v1 trap §3.1 synthesis,
+  v2c trap, inform acknowledged — sender exit 0 proves the ack). 8 rows.
 - pure-python harness self-test: `selftest.py` (40 cases), proves both
   python sides without qsnmp.
-- PENDING slices: qsnmp Agent vs pysnmp manager (`manager.py` ready;
-  blocked on task #5); traps/informs both directions (QSnmpTrapListener
-  exists, needs a pysnmp ntfrcv fixture + sendInform target); USM matrix
-  (blocked on task #6).
+- PENDING slices: v3/USM — primitive-level evidence in task #13
+  (`test_interop_v3.cpp`, fake authoritative engine vs real pysnmp v3
+  manager), product-level QSnmpAgent/QSnmpSession USM matrix stays in
+  task #7 once #12 lands.
 
 Robustness corpus (task #8): `tests/robustness/gen_corpus.py` — 79
 deterministic malformed datagrams keyed to RB-* rows + manifest.json;

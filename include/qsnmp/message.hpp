@@ -208,6 +208,74 @@ inline std::expected<QList<VarBind>, Error> varBindsFromWire(const std::vector<w
     return out;
 }
 
+// Pdu -> wire pdus CHOICE (TrapV1 has its own structure and is not handled
+// here; GetBulk maps to bulk_pdu). Shared by Message::encode and the v3
+// ScopedPDU encoder.
+inline std::expected<wire::pdus, Error> pduToWire(const Pdu & p) {
+    if (p.type == PduType::GetBulkRequest)
+        return wire::pdus{asn1::implicit<5, wire::bulk_pdu>{
+            {p.requestId, p.nonRepeaters, p.maxRepetitions, varBindsToWire(p.varbinds)}}};
+    wire::pdu wp{p.requestId, static_cast<qint32>(p.errorStatus), p.errorIndex, varBindsToWire(p.varbinds)};
+    switch (p.type) {
+    case PduType::GetRequest:
+        return wire::pdus{asn1::implicit<0, wire::pdu>{std::move(wp)}};
+    case PduType::GetNextRequest:
+        return wire::pdus{asn1::implicit<1, wire::pdu>{std::move(wp)}};
+    case PduType::Response:
+        return wire::pdus{asn1::implicit<2, wire::pdu>{std::move(wp)}};
+    case PduType::SetRequest:
+        return wire::pdus{asn1::implicit<3, wire::pdu>{std::move(wp)}};
+    case PduType::InformRequest:
+        return wire::pdus{asn1::implicit<6, wire::pdu>{std::move(wp)}};
+    case PduType::TrapV2:
+        return wire::pdus{asn1::implicit<7, wire::pdu>{std::move(wp)}};
+    case PduType::Report:
+        return wire::pdus{asn1::implicit<8, wire::pdu>{std::move(wp)}};
+    case PduType::TrapV1:
+    case PduType::GetBulkRequest:
+        break;
+    }
+    return std::unexpected(Error::semantic(QStringLiteral("PDU type %1 has no plain-PDU wire form")
+                                               .arg(static_cast<int>(p.type))));
+}
+
+// wire pdus CHOICE -> Pdu (deep copy). The v1 Trap alternative is rejected;
+// callers that accept it (Message::fromWire) handle [4] before calling this.
+inline std::expected<Pdu, Error> pduFromWire(const wire::pdus & data) {
+    using R = std::expected<Pdu, Error>;
+    return std::visit(
+        overloaded{
+            [](const asn1::implicit<4, wire::trap_pdu> &) -> R {
+                return std::unexpected(Error::semantic(QStringLiteral("v1 Trap-PDU has no plain-PDU form")));
+            },
+            [](const asn1::implicit<5, wire::bulk_pdu> & tagged) -> R {
+                auto varbinds = varBindsFromWire(tagged.value.bindings);
+                if (!varbinds)
+                    return std::unexpected(varbinds.error());
+                Pdu p;
+                p.type = PduType::GetBulkRequest;
+                p.requestId = tagged.value.request_id;
+                p.nonRepeaters = tagged.value.non_repeaters;
+                p.maxRepetitions = tagged.value.max_repetitions;
+                p.varbinds = std::move(*varbinds);
+                return p;
+            },
+            []<std::uint32_t N>(const asn1::implicit<N, wire::pdu> & tagged) -> R {
+                auto varbinds = varBindsFromWire(tagged.value.bindings);
+                if (!varbinds)
+                    return std::unexpected(varbinds.error());
+                Pdu p;
+                p.type = static_cast<PduType>(N);
+                p.requestId = tagged.value.request_id;
+                p.errorStatus = static_cast<ErrorStatus>(tagged.value.error_status);
+                p.errorIndex = tagged.value.error_index;
+                p.varbinds = std::move(*varbinds);
+                return p;
+            },
+        },
+        data);
+}
+
 } // namespace detail
 
 inline std::optional<Error> Message::validate() const {
@@ -268,39 +336,10 @@ inline std::expected<QByteArray, Error> Message::encode() const {
     wm.community = asn1::bytes::view(asn1::buffer_view(community));
 
     if (const auto * p = std::get_if<Pdu>(&pdu)) {
-        if (p->type == PduType::GetBulkRequest) {
-            wm.data = asn1::implicit<5, wire::bulk_pdu>{
-                {p->requestId, p->nonRepeaters, p->maxRepetitions, detail::varBindsToWire(p->varbinds)}};
-        } else {
-            wire::pdu wp{p->requestId, static_cast<qint32>(p->errorStatus), p->errorIndex,
-                         detail::varBindsToWire(p->varbinds)};
-            switch (p->type) {
-            case PduType::GetRequest:
-                wm.data = asn1::implicit<0, wire::pdu>{std::move(wp)};
-                break;
-            case PduType::GetNextRequest:
-                wm.data = asn1::implicit<1, wire::pdu>{std::move(wp)};
-                break;
-            case PduType::Response:
-                wm.data = asn1::implicit<2, wire::pdu>{std::move(wp)};
-                break;
-            case PduType::SetRequest:
-                wm.data = asn1::implicit<3, wire::pdu>{std::move(wp)};
-                break;
-            case PduType::InformRequest:
-                wm.data = asn1::implicit<6, wire::pdu>{std::move(wp)};
-                break;
-            case PduType::TrapV2:
-                wm.data = asn1::implicit<7, wire::pdu>{std::move(wp)};
-                break;
-            case PduType::Report:
-                wm.data = asn1::implicit<8, wire::pdu>{std::move(wp)};
-                break;
-            case PduType::TrapV1:
-            case PduType::GetBulkRequest:
-                Q_UNREACHABLE(); // excluded by validate() / the branch above
-            }
-        }
+        auto data = detail::pduToWire(*p);
+        if (!data)
+            return std::unexpected(data.error()); // TrapV1-typed Pdu: excluded by validate()
+        wm.data = std::move(*data);
     } else {
         const auto & trap = std::get<TrapPduV1>(pdu);
         const quint32 v4 = trap.agentAddr.toIPv4Address();
@@ -326,63 +365,28 @@ inline std::expected<Message, Error> Message::fromWire(const wire::message & wm)
     out.version = static_cast<Version>(wm.version);
     out.community = detail::toByteArray(wm.community);
 
-    auto convertPdu = [](const wire::pdu & wp, PduType type) -> std::expected<Pdu, Error> {
-        auto varbinds = detail::varBindsFromWire(wp.bindings);
+    if (const auto * tagged = std::get_if<asn1::implicit<4, wire::trap_pdu>>(&wm.data)) {
+        const wire::trap_pdu & wt = tagged->value;
+        const auto s = wt.agent_addr.value.span();
+        if (s.size() != 4)
+            return std::unexpected(
+                Error::semantic(QStringLiteral("trap agent-addr must be exactly 4 octets, got %1").arg(s.size())));
+        auto varbinds = detail::varBindsFromWire(wt.bindings);
         if (!varbinds)
             return std::unexpected(varbinds.error());
-        Pdu p;
-        p.type = type;
-        p.requestId = wp.request_id;
-        p.errorStatus = static_cast<ErrorStatus>(wp.error_status);
-        p.errorIndex = wp.error_index;
-        p.varbinds = std::move(*varbinds);
-        return p;
-    };
-
-    using R = std::expected<std::variant<Pdu, TrapPduV1>, Error>;
-    auto converted =
-        std::visit(detail::overloaded{
-                       [&](const asn1::implicit<4, wire::trap_pdu> & tagged) -> R {
-                           const wire::trap_pdu & wt = tagged.value;
-                           const auto s = wt.agent_addr.value.span();
-                           if (s.size() != 4)
-                               return std::unexpected(Error::semantic(
-                                   QStringLiteral("trap agent-addr must be exactly 4 octets, got %1").arg(s.size())));
-                           auto varbinds = detail::varBindsFromWire(wt.bindings);
-                           if (!varbinds)
-                               return std::unexpected(varbinds.error());
-                           TrapPduV1 t;
-                           t.enterprise = Oid::fromWire(wt.enterprise);
-                           t.agentAddr = QHostAddress(
-                               (std::to_integer<quint32>(s[0]) << 24) | (std::to_integer<quint32>(s[1]) << 16) |
-                               (std::to_integer<quint32>(s[2]) << 8) | std::to_integer<quint32>(s[3]));
-                           t.genericTrap = static_cast<GenericTrap>(wt.generic_trap);
-                           t.specificTrap = wt.specific_trap;
-                           t.timeStamp = wt.time_stamp.value;
-                           t.varbinds = std::move(*varbinds);
-                           return std::variant<Pdu, TrapPduV1>(std::move(t));
-                       },
-                       [&](const asn1::implicit<5, wire::bulk_pdu> & tagged) -> R {
-                           const wire::bulk_pdu & wb = tagged.value;
-                           auto varbinds = detail::varBindsFromWire(wb.bindings);
-                           if (!varbinds)
-                               return std::unexpected(varbinds.error());
-                           Pdu p;
-                           p.type = PduType::GetBulkRequest;
-                           p.requestId = wb.request_id;
-                           p.nonRepeaters = wb.non_repeaters;
-                           p.maxRepetitions = wb.max_repetitions;
-                           p.varbinds = std::move(*varbinds);
-                           return std::variant<Pdu, TrapPduV1>(std::move(p));
-                       },
-                       [&]<std::uint32_t N>(const asn1::implicit<N, wire::pdu> & tagged) -> R {
-                           auto p = convertPdu(tagged.value, static_cast<PduType>(N));
-                           if (!p)
-                               return std::unexpected(p.error());
-                           return std::variant<Pdu, TrapPduV1>(std::move(*p));
-                       },
-                   },
-                   wm.data);
+        TrapPduV1 t;
+        t.enterprise = Oid::fromWire(wt.enterprise);
+        t.agentAddr =
+            QHostAddress((std::to_integer<quint32>(s[0]) << 24) | (std::to_integer<quint32>(s[1]) << 16) |
+                         (std::to_integer<quint32>(s[2]) << 8) | std::to_integer<quint32>(s[3]));
+        t.genericTrap = static_cast<GenericTrap>(wt.generic_trap);
+        t.specificTrap = wt.specific_trap;
+        t.timeStamp = wt.time_stamp.value;
+        t.varbinds = std::move(*varbinds);
+        out.pdu = std::move(t);
+        return out;
+    }
+    auto converted = detail::pduFromWire(wm.data);
     if (!converted)
         return std::unexpected(converted.error());
     out.pdu = std::move(*converted);

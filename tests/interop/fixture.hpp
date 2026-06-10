@@ -8,9 +8,11 @@
 
 #include <QCoreApplication>
 #include <QDeadlineTimer>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QProcess>
 #include <QString>
+#include <QTimer>
 
 namespace qsnmp_interop {
 
@@ -138,6 +140,95 @@ private:
     quint16 m_port = 0;
     QProcess m_proc;
 };
+
+// Spawns notif_receiver.py (pysnmp notification receiver); parses READY,
+// then surfaces one "NOTIF ..." line per received notification.
+class NotifReceiver {
+public:
+    bool start() {
+        m_proc.setProcessChannelMode(QProcess::SeparateChannels);
+        m_proc.start(pythonExecutable(), {QStringLiteral("-u"), scriptDir() + QStringLiteral("/notif_receiver.py"),
+                                          QStringLiteral("--timeout"), QStringLiteral("600")});
+        if (!m_proc.waitForStarted(10000))
+            return false;
+        const QByteArray line = nextLine(20000);
+        const QList<QByteArray> parts = line.split(' ');
+        if (parts.size() != 3 || parts[0] != "READY")
+            return false;
+        m_host = QString::fromLatin1(parts[1]);
+        m_port = quint16(parts[2].toUInt());
+        return m_port != 0;
+    }
+
+    QString host() const {
+        return m_host;
+    }
+    quint16 port() const {
+        return m_port;
+    }
+
+    // Next full line from the receiver (normally a NOTIF line), empty on
+    // timeout or process exit.
+    QByteArray nextLine(int timeoutMs = 15000) {
+        QDeadlineTimer deadline(timeoutMs);
+        while (!m_proc.canReadLine()) {
+            if (m_proc.state() == QProcess::NotRunning || deadline.hasExpired())
+                return {};
+            m_proc.waitForReadyRead(qMax<int>(1, int(deadline.remainingTime())));
+        }
+        return m_proc.readLine().trimmed();
+    }
+
+    QString stderrText() {
+        return QString::fromUtf8(m_proc.readAllStandardError());
+    }
+
+    ~NotifReceiver() {
+        if (m_proc.state() != QProcess::NotRunning) {
+            m_proc.terminate();
+            if (!m_proc.waitForFinished(3000))
+                m_proc.kill();
+        }
+    }
+
+private:
+    QString m_host;
+    quint16 m_port = 0;
+    QProcess m_proc;
+};
+
+struct CliResult {
+    int exitCode = -1;
+    QByteArray output; // stdout
+    QByteArray errors; // stderr
+};
+
+// Runs a one-shot python helper (manager.py / send_notif.py) while KEEPING
+// THE QT EVENT LOOP SPINNING, so an in-process QSnmpAgent / trap listener
+// keeps serving concurrently. Returns exitCode -1 on timeout.
+inline CliResult runPython(const QString & script, const QStringList & args, int timeoutMs = 30000) {
+    QProcess proc;
+    proc.setProcessChannelMode(QProcess::SeparateChannels);
+    QEventLoop loop;
+    QObject::connect(&proc, &QProcess::finished, &loop, &QEventLoop::quit);
+    QTimer guard;
+    guard.setSingleShot(true);
+    QObject::connect(&guard, &QTimer::timeout, &loop, &QEventLoop::quit);
+    guard.start(timeoutMs);
+    proc.start(pythonExecutable(),
+               QStringList{QStringLiteral("-u"), scriptDir() + QStringLiteral("/") + script} + args);
+    loop.exec();
+    CliResult result;
+    if (proc.state() != QProcess::NotRunning) {
+        proc.kill();
+        proc.waitForFinished(2000);
+        return result; // exitCode -1 = timeout
+    }
+    result.exitCode = proc.exitCode();
+    result.output = proc.readAllStandardOutput();
+    result.errors = proc.readAllStandardError();
+    return result;
+}
 
 // True when the resolved python can import pysnmp+pyasn1; use with QSKIP.
 inline bool pythonUsable() {
