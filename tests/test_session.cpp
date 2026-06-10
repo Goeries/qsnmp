@@ -253,7 +253,7 @@ private slots:
         // The injection-DoS scenario: an attacker-style wrong-community
         // response arrives FIRST (correlated id, right source), then the
         // genuine one. The request must succeed with the genuine payload —
-        // the bogus datagram is discarded per RFC 1157 §4.1.1 without
+        // the bogus datagram is discarded per RFC 1157 §4.1 step 3 without
         // consuming the pending entry.
         QUdpSocket raw;
         QVERIFY(raw.bind(QHostAddress::LocalHost, 0));

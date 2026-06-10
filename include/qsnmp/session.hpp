@@ -448,7 +448,7 @@ private:
         // Response filter: a correlated datagram whose community does not
         // match is unauthenticated noise — it is dropped (counted as
         // transport().stats().droppedFiltered) WITHOUT consuming the
-        // pending request, per the RFC 1157 §4.1.1 discard rule. An
+        // pending request, per the RFC 1157 §4.1 step 3 discard rule. An
         // off-path attacker guessing the request-id but not the community
         // cannot abort a live request; the genuine response still lands.
         auto raw = co_await m_transport.sendRequest(*encoded, m_config.target, pdu.requestId, m_config.retry, st,
@@ -484,7 +484,7 @@ private:
                                          .arg(static_cast<qint32>(m_config.version))));
         // Defense-in-depth backstop only: community mismatches are
         // discarded at the transport (response filter) without consuming
-        // the request, per RFC 1157 §4.1.1 — a datagram reaching this
+        // the request, per RFC 1157 §4.1 step 3 — a datagram reaching this
         // check has already passed the shallow community comparison.
         if (response.community != m_config.community)
             return std::unexpected(

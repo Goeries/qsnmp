@@ -177,3 +177,44 @@ so its suspended frames unwind while the listener/registry still exist.
   consistency without locks; the FIFO absorbs bursts).
 - v3 (task #6/#12) sits above: this engine is community-based; the v3 message
   layer reuses the same PDU processing.
+
+## SNMPv3 serving (task #18, added after the original drop)
+
+Configured `v3Users` turn the agent into the RFC 3414 authoritative engine.
+Composition, not reimplementation: codec's pure USM primitives
+(verify/decryptInMessage inbound, encryptInMessage/encodeSigned outbound),
+the shipped `QSnmpEngineIdentity` (RFC 3411 §5 generation, persisted boots
+with refuse-to-start-on-save-failure, §2.2 time rollover, ±150 s window) and
+the SAME PDU processors as v2c (RFC 3416 over v3; the v1 translation layer
+simply does not apply).
+
+Routing: `peekMsgId` answers only for version-3 envelopes, so v3 datagrams
+fork off before the community decode; with no configured users they fall
+through and drop exactly as before.
+
+The §3.2 receive ladder, each step counted in `stats().usmStats`:
+unknown/empty engineID → unauthenticated identity Report (engine ID only —
+boots/time ZERO, the ratified never-seed-timeliness-unauthenticated rule);
+unknown user → unknownUserNames Report; securityLevel above the user's
+capability OR below its required minimum (the VACM-less anti-downgrade rule:
+configured keys imply the minimum, relaxable per user) → unsupportedSecLevels;
+MAC failure → wrongDigests Report, never any response; out-of-window →
+SIGNED notInTimeWindows Report carrying our clock (the only unauthenticated→
+trusted transition); decrypt failure → SIGNED decryptionErrors Report. Only
+the default context (empty/our engineID, empty name) is served.
+
+Responses echo msgId and securityLevel, carry our boots/time, and are sealed
+per the request level (encrypt-then-sign). Size control honors
+min(requester msgMaxSize, local maxMessageSize): probe-encode with the MAC
+placeholder + a small seal margin, GetBulk trims (RAT-2: never tooBig),
+everything else degrades to the empty-bindings tooBig alternate; the §4.2.5
+Set pre-check runs against the same limit. Access: authenticated users read;
+`allowWrite` gates Sets (denied → noAccess@1).
+
+Evidence: test_agent.cpp v3* (codec-primitive scripted manager: discovery
+seeds identity only, signed serve, authPriv round trip, wrong key →
+wrongDigests + no response, downgrade refused, read-only user, coexistence
+with communities) and tests/interop/test_interop_v3agent.cpp (live pysnmp
+manager vs the REAL agent: noAuthNoPriv/authNoPriv-MD5/authNoPriv-SHA1/
+authPriv-SHA1-AES128/authPriv-MD5-DES all green, wrong-key and unknown-user
+negatives, post-attack survival).

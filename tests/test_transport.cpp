@@ -11,6 +11,9 @@
 #include <QUdpSocket>
 #include <QtEndian>
 
+#include <chrono>
+#include <thread>
+
 #include <QtCoroutine/qtask.hpp>
 #include <QtCoroutine/qtcoroutine.hpp>
 #include <qsnmp/transport.hpp>
@@ -377,6 +380,33 @@ private slots:
         QCOMPARE(r.error().kind, TransportErrorKind::Cancelled);
         QVERIFY2(clock.elapsed() < 5000, qPrintable(QString::number(clock.elapsed())));
         QCOMPARE(transport.pendingCount(), 0); // entry deregistered promptly
+    }
+
+    void cancellationFromAnotherThread() {
+        // The documented contract (README "Thread affinity", mirroring
+        // QtCoroutine's): request_stop() may be called from ANY thread;
+        // the resume is marshalled back to the owning thread. Exercise it
+        // from a real second thread — not a timer on the owning loop —
+        // so the cross-thread stop_callback → queued-resume path is what
+        // actually runs (and what TSan sees in sanitizer CI).
+        FakeResponder silent(nullptr);
+        auto transport = makeTransport();
+        QVERIFY(transport.open(QHostAddress::LocalHost).has_value());
+
+        std::stop_source stop;
+        const qint32 id = transport.allocateRequestId();
+        auto task = transport.sendRequest(makePayload(id), silent.endpoint(), id, {10s, 0}, stop.get_token());
+
+        std::thread stopper([&stop] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            stop.request_stop();
+        });
+        const auto r = waitFor(task);
+        stopper.join();
+
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind, TransportErrorKind::Cancelled);
+        QCOMPARE(transport.pendingCount(), 0); // settled cleanly on the owning thread
     }
 
     void taskDestructionDeregisters() {

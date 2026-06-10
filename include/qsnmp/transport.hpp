@@ -297,7 +297,7 @@ public:
     // arrive. v1/v2c sessions verify the community string here (the
     // community is the authenticator: an off-path attacker who can guess
     // the request-id but not the community must not be able to abort live
-    // requests, RFC 1157 §4.1.1 discard rule); a v3 transport would check
+    // requests, RFC 1157 §4.1 step 3 discard rule); a v3 transport would check
     // the security parameters instead. Must never throw.
     using ResponseFilter = std::function<bool(const QByteArray &)>;
 

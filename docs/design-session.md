@@ -25,7 +25,8 @@ Deliberate choices:
   (noSuchName/badValue/readOnly — proxy compatibility) [CC-6].
 - **Error responses return no varbinds** — RFC 3416 §4.2.4 says receivers
   ignore the values [CC-7]; the error carries index + OID instead.
-- **Community mismatches are discarded, not surfaced** (RFC 1157 §4.1.1).
+- **Community mismatches are discarded, not surfaced** (RFC 1157 §4.1
+  step 3).
   The session installs a transport `ResponseFilter` that shallow-compares
   the response community (`peekCommunity`) before a correlated datagram
   may complete the request: a mismatch is dropped (counted as

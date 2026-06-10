@@ -986,6 +986,311 @@ private slots:
         QCOMPARE(result.error().kind, QSnmpNotifyError::Kind::InvalidArgument);
     }
 
+    // ---- SNMPv3 serving (task #18) -------------------------------
+    //
+    // A scripted v3 manager built from the codec primitives drives the REAL
+    // agent: discovery, time sync, signed/encrypted exchanges, and the
+    // security negatives. (The pysnmp version of this matrix lives in
+    // tests/interop/.)
+
+private: // helpers, invisible to moc
+    static QSnmpAgentConfig v3Config() {
+        QSnmpAgentConfig config = Fixture::defaultConfig();
+        qsnmp::QSnmpV3AgentUser sha;
+        sha.userName = QByteArrayLiteral("u-sha");
+        sha.authProtocol = qsnmp::usm::AuthProtocol::Sha1;
+        sha.authPassword = QByteArrayLiteral("maplesyrup-auth");
+        config.v3Users.append(sha);
+        qsnmp::QSnmpV3AgentUser priv = sha;
+        priv.userName = QByteArrayLiteral("u-priv");
+        priv.privProtocol = qsnmp::usm::PrivProtocol::Aes128;
+        priv.privPassword = QByteArrayLiteral("maplesyrup-priv");
+        if (qsnmp::crypto::privacyCompiled)
+            config.v3Users.append(priv);
+        qsnmp::QSnmpV3AgentUser readOnly = sha;
+        readOnly.userName = QByteArrayLiteral("u-ro");
+        readOnly.allowWrite = false;
+        config.v3Users.append(readOnly);
+        return config;
+    }
+
+    static qsnmp::V3Message v3Probe(qint32 msgId, Pdu pdu) {
+        qsnmp::V3Message msg;
+        msg.msgId = msgId;
+        msg.msgMaxSize = 65507;
+        msg.reportable = true;
+        msg.securityLevel = qsnmp::SecurityLevel::NoAuthNoPriv;
+        msg.scopedPduData = qsnmp::ScopedPdu{QByteArray(), QByteArray(), std::move(pdu)};
+        return msg;
+    }
+
+    static Pdu getPdu(qint32 requestId, std::initializer_list<const char *> oids = {}) {
+        Pdu pdu;
+        pdu.type = PduType::GetRequest;
+        pdu.requestId = requestId;
+        pdu.varbinds = names(oids);
+        return pdu;
+    }
+
+    // Discovery + time synchronization: returns the agent's engine
+    // parameters as a non-authoritative peer learns them.
+    struct EngineParams {
+        QByteArray engineId;
+        qint32 boots = 0;
+        qint32 time = 0;
+    };
+
+    // The time-sync probe runs at the USER's full security level — an
+    // authPriv user's probe must itself be authPriv, or the agent's
+    // anti-downgrade rule will (correctly) refuse it.
+    std::optional<EngineParams> discoverAndSync(const QSnmpAgent & agent, const QByteArray & userName,
+                                                const QByteArray & authKeyOrEmpty, qsnmp::usm::AuthProtocol proto,
+                                                qsnmp::usm::PrivProtocol privProto = qsnmp::usm::PrivProtocol::None,
+                                                const QByteArray & privPassword = {}) {
+        // RFC 3414 §4 step 1: the unauthenticated identity probe.
+        const auto probeBytes = v3Probe(1001, getPdu(9001)).encode();
+        if (!probeBytes)
+            return std::nullopt;
+        const auto reportBytes = ScriptedManager::exchangeRaw(agent, *probeBytes, 500ms);
+        if (!reportBytes)
+            return std::nullopt;
+        const auto report = qsnmp::V3Message::decode(*reportBytes);
+        if (!report || report->usm.engineId.isEmpty())
+            return std::nullopt;
+        // ratified rule: the unauthenticated Report must NOT seed boots/time
+        if (report->usm.engineBoots != 0 || report->usm.engineTime != 0)
+            return std::nullopt;
+
+        EngineParams params{report->usm.engineId, 0, 0};
+        if (proto == qsnmp::usm::AuthProtocol::None)
+            return params;
+
+        // step 2: authenticated request with zero boots/time earns a SIGNED
+        // notInTimeWindows Report carrying the real clock.
+        const QByteArray key =
+            authKeyOrEmpty.isEmpty()
+                ? qsnmp::usm::localizedKeyFromPassword(QByteArrayLiteral("maplesyrup-auth"), params.engineId, proto)
+                : authKeyOrEmpty;
+        qsnmp::V3Message sync = v3Probe(1002, getPdu(9002));
+        sync.securityLevel = privProto == qsnmp::usm::PrivProtocol::None ? qsnmp::SecurityLevel::AuthNoPriv
+                                                                         : qsnmp::SecurityLevel::AuthPriv;
+        sync.usm.engineId = params.engineId;
+        sync.usm.userName = userName;
+        sync.scopedPduData = qsnmp::ScopedPdu{params.engineId, QByteArray(), getPdu(9002)};
+        if (privProto != qsnmp::usm::PrivProtocol::None) {
+            const QByteArray privKey = qsnmp::usm::localizedKeyFromPassword(privPassword, params.engineId, proto);
+            quint64 salt = 7;
+            if (!qsnmp::usm::encryptInMessage(sync, privKey, privProto, salt).has_value())
+                return std::nullopt;
+        }
+        const auto syncBytes = qsnmp::usm::encodeSigned(std::move(sync), key, proto);
+        if (!syncBytes)
+            return std::nullopt;
+        const auto timeReportBytes = ScriptedManager::exchangeRaw(agent, *syncBytes, 500ms);
+        if (!timeReportBytes)
+            return std::nullopt;
+        if (!qsnmp::usm::verify(*timeReportBytes, key, proto)) // MUST be signed
+            return std::nullopt;
+        const auto timeReport = qsnmp::V3Message::decode(*timeReportBytes);
+        if (!timeReport)
+            return std::nullopt;
+        params.boots = timeReport->usm.engineBoots;
+        params.time = timeReport->usm.engineTime;
+        return params;
+    }
+
+private slots:
+    void v3DiscoveryReportSeedsIdentityOnly() {
+        Fixture f(v3Config());
+        const auto probeBytes = v3Probe(777, getPdu(1)).encode();
+        QVERIFY(probeBytes.has_value());
+        const auto replyBytes = ScriptedManager::exchangeRaw(f.agent, *probeBytes, 500ms);
+        QVERIFY(replyBytes.has_value());
+        const auto report = qsnmp::V3Message::decode(*replyBytes);
+        QVERIFY(report.has_value());
+        QCOMPARE(report->msgId, 777); // msgID echoed for correlation
+        QCOMPARE(report->securityLevel, qsnmp::SecurityLevel::NoAuthNoPriv);
+        QCOMPARE(report->usm.engineId, f.agent.engineIdentity()->engineId());
+        QCOMPARE(report->usm.engineBoots, 0); // never seeded unauthenticated
+        QCOMPARE(report->usm.engineTime, 0);
+        const qsnmp::ScopedPdu * scoped = report->scopedPdu();
+        QVERIFY(scoped != nullptr);
+        QCOMPARE(scoped->pdu.type, PduType::Report);
+        QCOMPARE(scoped->pdu.varbinds[0].oid, qsnmp::usm::usmStatsOid(qsnmp::usm::UsmStat::UnknownEngineIds));
+        QCOMPARE(f.agent.stats().usmStat(qsnmp::usm::UsmStat::UnknownEngineIds), 1U);
+    }
+
+    void v3AuthNoPrivServesSigned() {
+        Fixture f(v3Config());
+        const auto params = discoverAndSync(f.agent, "u-sha", {}, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(params.has_value());
+        QVERIFY(params->boots > 0); // a real boots counter arrived, signed
+
+        const QByteArray key = qsnmp::usm::localizedKeyFromPassword(QByteArrayLiteral("maplesyrup-auth"),
+                                                                    params->engineId, qsnmp::usm::AuthProtocol::Sha1);
+        qsnmp::V3Message get = v3Probe(1003, getPdu(9003, {"1.3.6.1.2.1.1.1.0"}));
+        get.securityLevel = qsnmp::SecurityLevel::AuthNoPriv;
+        get.usm.engineId = params->engineId;
+        get.usm.engineBoots = params->boots;
+        get.usm.engineTime = params->time;
+        get.usm.userName = QByteArrayLiteral("u-sha");
+        get.scopedPduData = qsnmp::ScopedPdu{params->engineId, QByteArray(), getPdu(9003, {"1.3.6.1.2.1.1.1.0"})};
+        const auto bytes = qsnmp::usm::encodeSigned(std::move(get), key, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(bytes.has_value());
+        const auto replyBytes = ScriptedManager::exchangeRaw(f.agent, *bytes, 500ms);
+        QVERIFY(replyBytes.has_value());
+        // the agent's response must verify under the same key...
+        QVERIFY(qsnmp::usm::verify(*replyBytes, key, qsnmp::usm::AuthProtocol::Sha1).has_value());
+        const auto reply = qsnmp::V3Message::decode(*replyBytes);
+        QVERIFY(reply.has_value());
+        QCOMPARE(reply->msgId, 1003);
+        const qsnmp::ScopedPdu * scoped = reply->scopedPdu();
+        QVERIFY(scoped != nullptr);
+        QCOMPARE(scoped->pdu.type, PduType::Response);
+        QCOMPARE(scoped->pdu.requestId, 9003);
+        QCOMPARE(scoped->pdu.errorStatus, ErrorStatus::NoError);
+        QCOMPARE(scoped->pdu.varbinds[0].value.octetString(), QByteArrayLiteral("qsnmp test agent"));
+    }
+
+    void v3AuthPrivRoundTrip() {
+        if (!qsnmp::crypto::privacyCompiled)
+            QSKIP("built without QSNMP_WITH_PRIVACY");
+        Fixture f(v3Config());
+        const auto params = discoverAndSync(f.agent, "u-priv", {}, qsnmp::usm::AuthProtocol::Sha1,
+                                            qsnmp::usm::PrivProtocol::Aes128, QByteArrayLiteral("maplesyrup-priv"));
+        QVERIFY(params.has_value());
+        const QByteArray authKey = qsnmp::usm::localizedKeyFromPassword(
+            QByteArrayLiteral("maplesyrup-auth"), params->engineId, qsnmp::usm::AuthProtocol::Sha1);
+        const QByteArray privKey = qsnmp::usm::localizedKeyFromPassword(
+            QByteArrayLiteral("maplesyrup-priv"), params->engineId, qsnmp::usm::AuthProtocol::Sha1);
+
+        qsnmp::V3Message get = v3Probe(1004, getPdu(9004, {"1.3.6.1.4.1.4242.2.0"}));
+        get.securityLevel = qsnmp::SecurityLevel::AuthPriv;
+        get.usm.engineId = params->engineId;
+        get.usm.engineBoots = params->boots;
+        get.usm.engineTime = params->time;
+        get.usm.userName = QByteArrayLiteral("u-priv");
+        get.scopedPduData = qsnmp::ScopedPdu{params->engineId, QByteArray(), getPdu(9004, {"1.3.6.1.4.1.4242.2.0"})};
+        quint64 salt = 42;
+        QVERIFY(qsnmp::usm::encryptInMessage(get, privKey, qsnmp::usm::PrivProtocol::Aes128, salt).has_value());
+        const auto bytes = qsnmp::usm::encodeSigned(std::move(get), authKey, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(bytes.has_value());
+        const auto replyBytes = ScriptedManager::exchangeRaw(f.agent, *bytes, 500ms);
+        QVERIFY(replyBytes.has_value());
+        QVERIFY(qsnmp::usm::verify(*replyBytes, authKey, qsnmp::usm::AuthProtocol::Sha1).has_value());
+        auto reply = qsnmp::V3Message::decode(*replyBytes);
+        QVERIFY(reply.has_value());
+        QVERIFY(reply->isEncrypted()); // the agent answered encrypted, as it must
+        QVERIFY(qsnmp::usm::decryptInMessage(*reply, privKey, qsnmp::usm::PrivProtocol::Aes128).has_value());
+        const qsnmp::ScopedPdu * scoped = reply->scopedPdu();
+        QVERIFY(scoped != nullptr);
+        QCOMPARE(scoped->pdu.requestId, 9004);
+        QCOMPARE(scoped->pdu.varbinds[0].value.integer(), 7);
+    }
+
+    void v3WrongKeyNeverAccepted() {
+        Fixture f(v3Config());
+        const auto params = discoverAndSync(f.agent, "u-sha", {}, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(params.has_value());
+        const QByteArray wrongKey = qsnmp::usm::localizedKeyFromPassword(
+            QByteArrayLiteral("WRONG-password"), params->engineId, qsnmp::usm::AuthProtocol::Sha1);
+        qsnmp::V3Message get = v3Probe(1005, getPdu(9005, {"1.3.6.1.2.1.1.1.0"}));
+        get.securityLevel = qsnmp::SecurityLevel::AuthNoPriv;
+        get.usm.engineId = params->engineId;
+        get.usm.engineBoots = params->boots;
+        get.usm.engineTime = params->time;
+        get.usm.userName = QByteArrayLiteral("u-sha");
+        get.scopedPduData = qsnmp::ScopedPdu{params->engineId, QByteArray(), getPdu(9005, {"1.3.6.1.2.1.1.1.0"})};
+        const auto bytes = qsnmp::usm::encodeSigned(std::move(get), wrongKey, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(bytes.has_value());
+        const auto replyBytes = ScriptedManager::exchangeRaw(f.agent, *bytes, 300ms);
+        // the answer, if any, must be a wrongDigests REPORT — never a Response
+        if (replyBytes.has_value()) {
+            const auto reply = qsnmp::V3Message::decode(*replyBytes);
+            QVERIFY(reply.has_value());
+            const qsnmp::ScopedPdu * scoped = reply->scopedPdu();
+            QVERIFY(scoped != nullptr);
+            QCOMPARE(scoped->pdu.type, PduType::Report);
+            QCOMPARE(scoped->pdu.varbinds[0].oid, qsnmp::usm::usmStatsOid(qsnmp::usm::UsmStat::WrongDigests));
+        }
+        QCOMPARE(f.agent.stats().usmStat(qsnmp::usm::UsmStat::WrongDigests), 1U);
+    }
+
+    void v3UnknownUserGetsReport() {
+        Fixture f(v3Config());
+        const auto params = discoverAndSync(f.agent, "u-sha", {}, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(params.has_value());
+        qsnmp::V3Message get = v3Probe(1006, getPdu(9006));
+        get.usm.engineId = params->engineId;
+        get.usm.userName = QByteArrayLiteral("nobody");
+        get.scopedPduData = qsnmp::ScopedPdu{params->engineId, QByteArray(), getPdu(9006)};
+        const auto bytes = get.encode();
+        QVERIFY(bytes.has_value());
+        const auto replyBytes = ScriptedManager::exchangeRaw(f.agent, *bytes, 500ms);
+        QVERIFY(replyBytes.has_value());
+        const auto reply = qsnmp::V3Message::decode(*replyBytes);
+        QVERIFY(reply.has_value());
+        QCOMPARE(reply->scopedPdu()->pdu.varbinds[0].oid,
+                 qsnmp::usm::usmStatsOid(qsnmp::usm::UsmStat::UnknownUserNames));
+    }
+
+    void v3DowngradeToNoAuthRefused() { // the VACM-less anti-downgrade rule
+        Fixture f(v3Config());
+        const auto params = discoverAndSync(f.agent, "u-sha", {}, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(params.has_value());
+        qsnmp::V3Message get = v3Probe(1007, getPdu(9007, {"1.3.6.1.2.1.1.1.0"}));
+        get.usm.engineId = params->engineId;
+        get.usm.userName = QByteArrayLiteral("u-sha"); // auth user, NO auth flags
+        get.scopedPduData = qsnmp::ScopedPdu{params->engineId, QByteArray(), getPdu(9007, {"1.3.6.1.2.1.1.1.0"})};
+        const auto bytes = get.encode();
+        QVERIFY(bytes.has_value());
+        const auto replyBytes = ScriptedManager::exchangeRaw(f.agent, *bytes, 500ms);
+        QVERIFY(replyBytes.has_value());
+        const auto reply = qsnmp::V3Message::decode(*replyBytes);
+        QVERIFY(reply.has_value());
+        QCOMPARE(reply->scopedPdu()->pdu.type, PduType::Report); // refused, not served
+        QCOMPARE(reply->scopedPdu()->pdu.varbinds[0].oid,
+                 qsnmp::usm::usmStatsOid(qsnmp::usm::UsmStat::UnsupportedSecLevels));
+        QCOMPARE(f.agent.stats().usmStat(qsnmp::usm::UsmStat::UnsupportedSecLevels), 1U);
+    }
+
+    void v3ReadOnlyUserCannotSet() {
+        Fixture f(v3Config());
+        const auto params = discoverAndSync(f.agent, "u-ro", {}, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(params.has_value());
+        const QByteArray key = qsnmp::usm::localizedKeyFromPassword(QByteArrayLiteral("maplesyrup-auth"),
+                                                                    params->engineId, qsnmp::usm::AuthProtocol::Sha1);
+        Pdu set;
+        set.type = PduType::SetRequest;
+        set.requestId = 9008;
+        set.varbinds = {VarBind{oid("1.3.6.1.4.1.4242.2.0"), Value::integer(1)}};
+        qsnmp::V3Message msg = v3Probe(1008, set);
+        msg.securityLevel = qsnmp::SecurityLevel::AuthNoPriv;
+        msg.usm.engineId = params->engineId;
+        msg.usm.engineBoots = params->boots;
+        msg.usm.engineTime = params->time;
+        msg.usm.userName = QByteArrayLiteral("u-ro");
+        msg.scopedPduData = qsnmp::ScopedPdu{params->engineId, QByteArray(), std::move(set)};
+        const auto bytes = qsnmp::usm::encodeSigned(std::move(msg), key, qsnmp::usm::AuthProtocol::Sha1);
+        QVERIFY(bytes.has_value());
+        const auto replyBytes = ScriptedManager::exchangeRaw(f.agent, *bytes, 500ms);
+        QVERIFY(replyBytes.has_value());
+        const auto reply = qsnmp::V3Message::decode(*replyBytes);
+        QVERIFY(reply.has_value());
+        QCOMPARE(reply->scopedPdu()->pdu.type, PduType::Response);
+        QCOMPARE(reply->scopedPdu()->pdu.errorStatus, ErrorStatus::NoAccess); // §4.2.5 rule 1
+        QCOMPARE(f.agent.mib().staticValue(oid("1.3.6.1.4.1.4242.2.0"))->integer(), 7);
+    }
+
+    void v3AndCommunityCoexist() {
+        Fixture f(v3Config());
+        // the community path is unaffected by configured v3 users
+        auto resp =
+            f.manager.exchange(f.agent, makeRequest(PduType::GetRequest, Version::V2c, names({"1.3.6.1.2.1.1.1.0"})));
+        QVERIFY(resp.has_value());
+        QCOMPARE(pduOf(*resp).errorStatus, ErrorStatus::NoError);
+    }
+
     // ---- lifecycle -----------------------------------------------
 
     void stopSettlesAndRestarts() {

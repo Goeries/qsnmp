@@ -61,8 +61,8 @@ Every request gets per-attempt timeout × retransmission (default 1 s × 3,
 configurable per session), request-id correlation with any number of
 requests in flight, source-endpoint verification, and a community
 authenticity gate: a response whose community does not match is *discarded*
-(RFC 1157 §4.1.1) without consuming the pending request — unauthenticated
-noise cannot abort live requests.
+(RFC 1157 §4.1 step 3) without consuming the pending request —
+unauthenticated noise cannot abort live requests.
 
 Cancellation is `std::stop_token` end to end:
 
@@ -154,11 +154,22 @@ to shut down, request stop, let the tasks settle, then destroy.
 
 ## The Agent: QSnmpAgent
 
-A command responder + notification originator serving SNMPv1 and SNMPv2c
-with full RFC 3416 §4.2 / RFC 1157 §4.1 semantics, including the RFC 3584
-coexistence rules (Counter64 invisibility to v1, exception and error-status
-translation). One agent per port; requests are served strictly in arrival
-order, with bursts absorbed by a bounded queue.
+A command responder + notification originator serving SNMPv1, SNMPv2c and
+SNMPv3/USM with full RFC 3416 §4.2 / RFC 1157 §4.1 semantics, including the
+RFC 3584 coexistence rules (Counter64 invisibility to v1, exception and
+error-status translation). One agent per port; requests are served strictly
+in arrival order, with bursts absorbed by a bounded queue.
+
+Configuring `v3Users` makes the agent the RFC 3414 AUTHORITATIVE engine:
+engine-identity discovery, time synchronization, per-user MD5/SHA-1 auth and
+AES/DES privacy (`QSNMP_WITH_PRIVACY`), usmStats Reports and the full §3.2
+receive ladder — pysnmp-verified at every security level. Engine identity is
+ephemeral by default; persist it (and the RFC 3414 §2.2 boots counter) with
+the `loadEngineState`/`saveEngineState` callbacks or
+`QSnmpEngineIdentity::startWithFile`. A configured user's security level
+cannot be downgraded: requests below the level implied by its keys are
+refused with `usmStatsUnsupportedSecLevels` (relax per user via
+`minimumSecurityLevel`).
 
 ```cpp
 qsnmp::QSnmpAgent agent({
@@ -256,7 +267,7 @@ Configure with `-DQSNMP_BUILD_EXAMPLES=ON`:
 |---|---|
 | SNMPv1 (RFC 1157) | supported (Manager + Agent + traps) |
 | SNMPv2c (RFC 1901/3416) | supported (Manager + Agent + traps/informs) |
-| SNMPv3/USM (RFC 3411–3414, 3826, 7860) | Manager side supported (discovery, time sync, MD5/SHA-1/SHA-2 auth, AES/DES privacy behind `QSNMP_WITH_PRIVACY`; pysnmp-verified at all three security levels); Agent-side v3 serving planned |
+| SNMPv3/USM (RFC 3411–3414, 3826, 7860) | supported (Manager + Agent: discovery, time sync, MD5/SHA-1/SHA-2 auth, AES/DES privacy behind `QSNMP_WITH_PRIVACY`; pysnmp-verified at all three security levels in both directions) |
 
 ## Design documents
 
