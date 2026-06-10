@@ -1,0 +1,6 @@
+[submodule "external/asn1"]
+	path = external/asn1
+	url = https://github.com/Goeries/asn1.git
+[submodule "external/qtcoroutine"]
+	path = external/qtcoroutine
+	url = https://github.com/Goeries/qtcoroutine.git
