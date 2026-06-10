@@ -32,6 +32,13 @@ from pysnmp.proto import rfc1902
 TEST_ARC = (1, 3, 6, 1, 4, 1, 99999, 1)
 
 # (subid, syntax instance with value, max-access)
+#
+# CAUTION (compliance.md Appendix A.3): pyasn1 0.6.3 encodes Integer32
+# values at negative power-of-two boundaries (-128, -32768, -8388608,
+# -2^31) NON-minimally, which the asn1 library correctly rejects per
+# X.690 §8.3.2 — qsnmp drops such datagrams. Never use those values in
+# pysnmp-originated test data unless the test asserts the drop.
+# -12345 (0xcfc7, minimal) is safe and still exercises negatives.
 TEST_OBJECTS = [
     (1, rfc1902.OctetString("qsnmp interop fixture"), "read-only"),
     (2, rfc1902.Integer32(-12345), "read-only"),
