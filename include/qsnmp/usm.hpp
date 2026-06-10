@@ -4,12 +4,17 @@
 // Everything here is a PURE function of (bytes, keys, explicit context
 // values) → std::expected — no stored state, no I/O, no time source. The
 // engineID cache, boots/time synchronization, user database and salt
-// counter live in the flow layer (QSnmpSession / agent engine, task #12).
+// counter live in the flow layer (QSnmpSession's engine state on the
+// manager side, the agent engine on the authoritative side).
 // Acceptance tests run against tests/data/rfc3414_usm_kats.txt.
 //
 // Authentication uses Qt crypto only. Privacy needs OpenSSL
 // (QSNMP_WITH_PRIVACY); without it the encrypt/decrypt functions return a
 // clear error and the rest of this header still works.
+//
+// Error texts sometimes carry a "(usmStatsXxx)" parenthetical. That is an
+// INFORMATIONAL log hint, not a parseable contract — the typed Report-PDU
+// mapping comes from actual usmStats varbinds via usmStatFromOid().
 #pragma once
 
 #include <cstring>
@@ -216,6 +221,10 @@ inline std::optional<std::pair<qsizetype, qsizetype>> locateAuthParams(QByteArra
 // with a zero-filled msgAuthenticationParameters of the protocol's length,
 // then written into place (RFC 3414 §6.3.1). Digest placement is handled
 // here — callers never touch offsets.
+//
+// Takes the message BY VALUE: callers typically std::move() it in, so
+// capture anything needed afterwards (msgId for transport correlation,
+// most commonly) BEFORE the move.
 [[nodiscard]] inline std::expected<QByteArray, Error> encodeSigned(V3Message msg, QByteArrayView localizedAuthKey,
                                                                    AuthProtocol proto) {
     if (proto == AuthProtocol::None)
@@ -271,6 +280,12 @@ inline std::optional<std::pair<qsizetype, qsizetype>> locateAuthParams(QByteArra
 }
 
 // --- privacy --------------------------------------------------------------------- //
+//
+// Privacy keys are localized with the user's AUTH protocol (RFC 3414 §8.x /
+// RFC 3826 §1.2): every supported auth protocol's Kul meets the privacy key
+// requirement — Md5's 16 octets is the minimum and exactly sufficient for
+// both CBC-DES (8-octet key + 8-octet pre-IV) and AES-128 (16-octet key);
+// longer Kuls (Sha1+) are truncated to the leading octets.
 
 struct EncryptedScopedPdu {
     QByteArray ciphertext; // becomes the encryptedPDU OCTET STRING
@@ -429,10 +444,12 @@ encryptScopedPdu(QByteArrayView scopedPduBer, QByteArrayView localizedPrivKey, q
 
 // --- message-level privacy helpers (work on V3Message in place) ------------------- //
 
-// Encrypts msg's plaintext ScopedPdu: fills usm.privParams and replaces the
-// variant with the encryptedPDU bytes. Uses msg.usm.engineBoots/engineTime
-// for the IV. `saltCounter` is the flow layer's live counter — consumed and
-// incremented on success (see encryptScopedPdu).
+// Encrypts msg's plaintext ScopedPdu: fills usm.privParams, replaces the
+// variant with the encryptedPDU bytes, and — the one mutating side effect
+// beyond those — forces msg.securityLevel to AuthPriv (an encrypted payload
+// at any other level would be unencodable). Uses msg.usm.engineBoots/
+// engineTime for the IV. `saltCounter` is the flow layer's live counter —
+// consumed and incremented on success (see encryptScopedPdu).
 [[nodiscard]] inline std::expected<void, Error> encryptInMessage(V3Message & msg, QByteArrayView localizedPrivKey,
                                                                  PrivProtocol proto, quint64 & saltCounter) {
     const auto * sp = msg.scopedPdu();

@@ -293,8 +293,8 @@ integration. Design decisions in docs/design-v3-usm.md.
 | USM-4 | HMAC truncation: MD5-96/SHA-96 = 12 octets (RFC 3414 §6/§7); SHA-224→16, SHA-256→24, SHA-384→32, SHA-512→48 (RFC 7860) ; MAC computed over whole message with msgAuthenticationParameters zero-filled; constant-time compare on verify | 3414 §6.3, §7.3; 7860 §4.2 | ✔ | test_v3 sign/verify round-trips + per-byte tamper sweep + pysnmp cross-acceptance (test_interop_v3: MD5, SHA1; vectors incl. SHA512) |
 | USM-5 | Timeliness (authoritative): reject when boots = 2^31−1, or boots mismatch, or |time delta| > 150 s → notInTimeWindows; non-authoritative: advance-only updates of cached boots/time, reject regressions | 3414 §2.2.3, §3.2(7) | ✔ | primitives: test_v3 stale-time/boots-regression; flow: test_v3flow discovery+caching, resync-once after reboot, QSnmpEngineIdentity persistence/boots/refusal semantics (#12) |
 | USM-6 | Discovery: probe with empty engineID (noAuthNoPriv, empty user) → Report usmStatsUnknownEngineIDs carrying the authoritative engineID; then time sync via authenticated probe → usmStatsNotInTimeWindows Report | 3414 §4 | ✔ | primitive level proven against a REAL pysnmp v3 manager (test_interop_v3: discovery + time-sync reports accepted, then served GETs); product-level in #12/#7 |
-| USM-7 | CBC-DES privacy: DES key = Kul[0..7] (parity bits ignored), pre-IV = Kul[8..15], IV = pre-IV ⊕ salt, salt never reused under a key; pad to block size | 3414 §8 | ✔ | round-trip + pysnmp cross-decrypt (MD5+DES) — note pysnmp always emits a full pad block (legal §8.1.1.2), decrypt tolerates 1..8 pad; OpenSSL-3 legacy provider required, DES is decode/interop-only by default (documented decision) |
-| USM-8 | CFB128-AES-128 privacy: key = Kul[0..15], IV = boots(4,BE) ‖ time(4,BE) ‖ salt(8); salt counter never reused under one key | 3826 §3.1 | ✔ | round-trip + pysnmp cross-decrypt (SHA1+AES, SHA512+AES); salt ownership: flow layer holds the counter, primitives consume by reference (design decision 'salt ownership') |
+| USM-7 | CBC-DES privacy: DES key = Kul[0..7] (parity bits ignored), pre-IV = Kul[8..15], IV = pre-IV ⊕ salt, salt never reused under a key; pad to block size | 3414 §8 | ✔ | primitive round-trip + pysnmp cross-decrypt; PRODUCT level: test_interop_usm authPriv-md5-des + authPriv-sha1-des full command cycles vs live pysnmp. pysnmp full-pad-block tolerance (§8.1.1.2); OpenSSL-3 legacy provider required; DES decode/interop-only by default |
+| USM-8 | CFB128-AES-128 privacy: key = Kul[0..15], IV = boots(4,BE) ‖ time(4,BE) ‖ salt(8); salt counter never reused under one key | 3826 §3.1 | ✔ | primitive round-trip + cross-decrypt; PRODUCT level: test_interop_usm authPriv-sha1-aes + authPriv-sha256-aes full cycles vs live pysnmp, plus wrong-priv-password never-decrypts negative |
 | USM-9 | AES-192/AES-256: NOT implemented (no standards-track key-extension — Blumenthal vs Reeder ambiguity); explicit InvalidArgument | (none — drafts only) | n/a | documented decision; revisit only against a concrete interop need |
 | USM-10 | Privacy availability: builds without OpenSSL support noAuthNoPriv + authNoPriv only; requesting priv without the feature → typed error, never silent downgrade | (engineering) | ☐ | QSNMP_WITH_PRIVACY gate exists ✔; the no-silent-downgrade assertion lands with #12 product tests |
 | USM-11 | usmStats counters exposed: the six §5 counters as named OIDs + usmStatFromOid() | 3414 §5 | ✔ | shipped with #6 |
@@ -403,10 +403,21 @@ Interop suite (task #7), `tests/interop/`, CTest label "interop":
   encrypt/decrypt; noAuthNoPriv / authNoPriv(MD5, SHA1) /
   authPriv(SHA1+AES128, MD5+DES). Tamper rejection covered by the
   per-byte sweep in `tests/test_v3.cpp`.
+- `test_interop_usm` — task #7 slice (d), product level: QSnmpSession
+  with QSnmpV3User vs a live pysnmp v3 agent (`responder_v3.py`, 8 USM
+  users): full get/walk/set round trips per cell over noAuthNoPriv /
+  authNoPriv(MD5, SHA1, SHA256) / authPriv(MD5+DES, SHA1+DES,
+  SHA1+AES128, SHA256+AES128) — discovery, time sync, msgID correlation,
+  sign/encrypt all transparent. Security negatives: wrong auth password
+  never falsely accepts (×3 protocols), wrong priv password never
+  decrypts, unknown user → typed Security error with
+  usmStatsUnknownUserNames, below-minimum security level rejected.
+  16 rows, 0 skips (both DES cells live — legacy provider present).
 - pure-python harness self-test: `selftest.py` (40 cases), proves both
   python sides without qsnmp.
-- PENDING slice: product-level QSnmpAgent/QSnmpSession USM matrix in
-  task #7 once #12 lands.
+- PENDING: qsnmp-Agent-side v3 serving direction of the USM matrix —
+  rides task #18 (authoritative engine in QSnmpAgent); wired by qa when
+  agent declares.
 
 Robustness runner (task #8): `tests/robustness/test_robustness_agent`
 (CTest label "robustness") — generates the corpus at test time, fires

@@ -88,11 +88,19 @@ public:
     explicit PysnmpResponder(QString community = QStringLiteral("public"))
         : m_community(std::move(community)) {}
 
+    // Use a different responder fixture (e.g. responder_v3.py). Scripts other
+    // than the default take no --community argument.
+    void setScript(QString script) {
+        m_script = std::move(script);
+    }
+
     bool start(int timeoutSec = 600) {
         m_proc.setProcessChannelMode(QProcess::SeparateChannels);
-        m_proc.start(pythonExecutable(), {QStringLiteral("-u"), scriptDir() + QStringLiteral("/responder.py"),
-                                          QStringLiteral("--community"), m_community, QStringLiteral("--timeout"),
-                                          QString::number(timeoutSec)});
+        QStringList args{QStringLiteral("-u"), scriptDir() + QStringLiteral("/") + m_script,
+                         QStringLiteral("--timeout"), QString::number(timeoutSec)};
+        if (m_script == QStringLiteral("responder.py"))
+            args << QStringLiteral("--community") << m_community;
+        m_proc.start(pythonExecutable(), args);
         if (!m_proc.waitForStarted(10000))
             return false;
         QDeadlineTimer deadline(20000);
@@ -136,6 +144,7 @@ public:
 
 private:
     QString m_community;
+    QString m_script = QStringLiteral("responder.py");
     QString m_host;
     quint16 m_port = 0;
     QProcess m_proc;

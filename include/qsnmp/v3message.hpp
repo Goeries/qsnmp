@@ -6,8 +6,20 @@
 // staged USM processing builds on. Signing, verification, encryption and
 // decryption are pure functions in qsnmp/usm.hpp that take explicit keys.
 //
+// Engine-discovery probe recipe (RFC 3414 §4): a V3Message with msgId set,
+// reportable = true, securityLevel = NoAuthNoPriv, every usm field left
+// empty/zero, and a plaintext ScopedPdu{empty contextEngineId/contextName,
+// GetRequest with a fresh requestId and no varbinds} — encode() and send;
+// the authoritative engine answers with a usmStatsUnknownEngineIDs Report
+// carrying its engineID.
+//
 // Policy matches Message: decode is strict BER / lenient semantics,
 // validate() reports compliance problems, encode() always validates.
+//
+// For the protocol flow that drives these primitives — discovery,
+// boots/time synchronization, Report handling — see QSnmpSession in
+// qsnmp/session.hpp (manager side) and QSnmpAgent in qsnmp/agent.hpp
+// (authoritative side).
 #pragma once
 
 #include <expected>

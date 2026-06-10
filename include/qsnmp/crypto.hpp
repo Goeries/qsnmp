@@ -1,4 +1,4 @@
-// qsnmp/crypto.hpp — SNMPv3 privacy availability probes (task #6 skeleton).
+// qsnmp/crypto.hpp — SNMPv3 privacy availability probes.
 //
 // USM *authentication* uses Qt crypto and is always available; *privacy*
 // (CBC-DES per RFC 3414 §8, CFB128-AES-128 per RFC 3826) needs OpenSSL EVP
