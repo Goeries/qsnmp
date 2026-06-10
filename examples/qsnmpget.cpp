@@ -43,7 +43,8 @@ int main(int argc, char ** argv) {
     parser.setApplicationDescription(QStringLiteral("SNMP GET — qsnmp example"));
     parser.addHelpOption();
     parser.addOptions({
-        {{"v", "version"}, QStringLiteral("SNMP version: 1 or 2c."), QStringLiteral("version"), QStringLiteral("2c")},
+        {{"v", "version"}, QStringLiteral("SNMP version: 1, 2c or 3."), QStringLiteral("version"),
+         QStringLiteral("2c")},
         {{"c", "community"},
          QStringLiteral("Community string."),
          QStringLiteral("community"),
@@ -107,7 +108,7 @@ int main(int argc, char ** argv) {
         }
         user.privPassword = parser.value("priv-pass").toUtf8();
         // Security level follows the supplied credentials, net-snmp style.
-        user.securityLevel = user.privProtocol != usm::PrivProtocol::None ? SecurityLevel::AuthPriv
+        user.securityLevel = user.privProtocol != usm::PrivProtocol::None   ? SecurityLevel::AuthPriv
                              : user.authProtocol != usm::AuthProtocol::None ? SecurityLevel::AuthNoPriv
                                                                             : SecurityLevel::NoAuthNoPriv;
         v3User = std::move(user);

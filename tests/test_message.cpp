@@ -50,12 +50,13 @@ private slots:
         QVERIFY(!Oid::fromString("1.40.1").has_value()); // second arc >= 40 with first < 2
         QVERIFY(Oid::fromString("2.40.1").has_value());  // ...but legal when first == 2
 
-        // cursor() is the relaxed walk-root/GetNext-cursor parse.
-        QVERIFY(Oid::cursor("1").has_value());
-        QVERIFY(!Oid::cursor("1")->isValid()); // a position, not an object name
-        QCOMPARE(Oid::cursor(QStringLiteral("1.3"))->toString(), QStringLiteral("1.3"));
-        QVERIFY(!Oid::cursor("").has_value());
-        QVERIFY(!Oid::cursor("1..3").has_value());
+        // prefix() is the relaxed subtree-prefix parse (walk roots, GetNext
+        // cursors, MIB registration roots).
+        QVERIFY(Oid::prefix("1").has_value());
+        QVERIFY(!Oid::prefix("1")->isValid()); // a position, not an object name
+        QCOMPARE(Oid::prefix(QStringLiteral("1.3"))->toString(), QStringLiteral("1.3"));
+        QVERIFY(!Oid::prefix("").has_value());
+        QVERIFY(!Oid::prefix("1..3").has_value());
 
         // 64-bit arc boundary: max fits, one more digit overflows.
         QVERIFY(Oid::fromString("1.3.18446744073709551615").has_value());

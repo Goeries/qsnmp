@@ -75,6 +75,16 @@ public:
         return QSnmpEngineIdentity(std::move(state), std::move(save));
     }
 
+    // Ephemeral mode (agent's default when no persistence callbacks are
+    // configured): a fresh random identity with boots = 1 per process.
+    // Sound, not just lazy — identity and boots must persist TOGETHER or
+    // not at all: a persisted engineId with a resetting boots counter
+    // would reopen the RFC 3414 §2.2 replay window, while a fresh
+    // identity per boot merely costs managers a rediscovery.
+    [[nodiscard]] static QSnmpEngineIdentity ephemeral(quint32 enterpriseNumber = examplePenNumber) {
+        return QSnmpEngineIdentity(State{generateEngineId(enterpriseNumber), 1}, {});
+    }
+
     // File-backed convenience storage: a single text line
     // "<engineId-hex> <boots>".
     [[nodiscard]] static std::expected<QSnmpEngineIdentity, QString>

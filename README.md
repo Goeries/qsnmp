@@ -5,13 +5,13 @@
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](https://en.cppreference.com/w/cpp/23)
 ![Qt6](https://img.shields.io/badge/Qt-6-41cd52.svg)
 
-> **Status: under construction.** The Manager and Agent APIs below work and
-> are tested (unit + pysnmp interop); SNMPv3 is in progress. Nothing is
-> stable until a tagged release.
+> **Status: under construction.** The Manager (v1/v2c/v3) and Agent
+> (v1/v2c) APIs below work and are tested (unit + pysnmp interop). Nothing
+> is stable until a tagged release.
 
 An ergonomic, RFC-compliant asynchronous SNMP library for C++23 and Qt 6,
-providing both an SNMP **Manager** and an SNMP **Agent** (v1 + v2c, v3 in
-progress). Header-only, built on [asn1](https://github.com/Goeries/asn1)
+providing both an SNMP **Manager** (v1, v2c, v3/USM) and an SNMP **Agent**
+(v1, v2c). Header-only, built on [asn1](https://github.com/Goeries/asn1)
 (BER codec) and [QtCoroutine](https://github.com/Goeries/qtcoroutine)
 (C++23 coroutines for Qt), with `QUdpSocket` as the transport.
 
@@ -62,6 +62,32 @@ Cancellation is `std::stop_token` end to end:
 std::stop_source stop;
 auto task = session.walk(*qsnmp::Oid::fromString("1.3.6.1.2.1.2"), {}, stop.get_token());
 // ... stop.request_stop() from anywhere; the task settles promptly.
+```
+
+### SNMPv3
+
+Setting `v3User` switches the session to SNMPv3/USM — same verbs, same
+walk, same informs. Engine discovery, timeliness synchronization, signing,
+verification and (with `QSNMP_WITH_PRIVACY`) encryption are automatic, as
+is the once-per-incident recovery for `usmStatsNotInTimeWindows` (resync)
+and `usmStatsUnknownEngineIDs` (rediscovery); other USM Reports surface as
+typed `Kind::Security` errors carrying the `usm::UsmStat`.
+
+```cpp
+qsnmp::QSnmpSession session({
+    .target = {QHostAddress("192.0.2.1")},
+    .v3User = qsnmp::QSnmpV3User{
+        .userName = "operator",
+        .authProtocol = qsnmp::usm::AuthProtocol::Sha1,
+        .authPassword = "authpass123",
+        .privProtocol = qsnmp::usm::PrivProtocol::Aes128,
+        .privPassword = "privpass123",
+        .securityLevel = qsnmp::SecurityLevel::AuthPriv,
+    },
+});
+// co_await session.get(...) — discovery and key localization happen on
+// first use; responses that fail MAC verification are discarded without
+// consuming the request, like everything else unauthentic.
 ```
 
 ### Receiving traps and informs: QSnmpTrapListener
@@ -201,13 +227,15 @@ Configure with `-DQSNMP_BUILD_EXAMPLES=ON`:
 
 | Program | Shows |
 |---|---|
-| `qsnmpget` | session config, `get`, typed-error exit codes, `waitFor` bridge |
+| `qsnmpget` | session config, `get`, typed-error exit codes, `waitFor` bridge, v3 credentials (`-u/--auth/-A/--priv/-X`) |
 | `qsnmpwalk` | `walk` with version-adaptive iteration, `--no-bulk`, result caps |
 | `qsnmptrapd` | trap/inform receive loop, normalized notifications, automatic inform acks |
 | `qsnmpagentd` | agent daemon: system group, every MIB value source, two-phase writes, startup trap, stats |
 
 ```sh
 ./examples/qsnmpget -c public 192.0.2.1 1.3.6.1.2.1.1.1.0
+./examples/qsnmpget -v 3 -u operator --auth sha -A authpass123 --priv aes -X privpass123 \
+    192.0.2.1 1.3.6.1.2.1.1.1.0
 ./examples/qsnmpwalk -v 1 192.0.2.1 1.3.6.1.2.1.1
 ./examples/qsnmptrapd -p 10162    # unprivileged port for experiments
 ./examples/qsnmpagentd -p 10161 -w private --trap-target 127.0.0.1:10162
@@ -217,9 +245,9 @@ Configure with `-DQSNMP_BUILD_EXAMPLES=ON`:
 
 | Version | Status |
 |---|---|
-| SNMPv1 (RFC 1157) | supported (Manager + traps) |
-| SNMPv2c (RFC 1901/3416) | supported (Manager + traps/informs) |
-| SNMPv3/USM (RFC 3411–3414) | in progress |
+| SNMPv1 (RFC 1157) | supported (Manager + Agent + traps) |
+| SNMPv2c (RFC 1901/3416) | supported (Manager + Agent + traps/informs) |
+| SNMPv3/USM (RFC 3411–3414, 3826, 7860) | Manager side supported (discovery, time sync, MD5/SHA-1/SHA-2 auth, AES/DES privacy behind `QSNMP_WITH_PRIVACY`; pysnmp-verified at all three security levels); Agent-side v3 serving planned |
 
 ## Design documents
 
@@ -230,11 +258,49 @@ Configure with `-DQSNMP_BUILD_EXAMPLES=ON`:
 - `docs/design-v3-usm.md` — SNMPv3/USM (in progress)
 - `docs/compliance.md` — RFC requirement matrix with test cross-references
 
+## Using the library
+
+Header-only (the [asn1](https://github.com/Goeries/asn1) and
+[QtCoroutine](https://github.com/Goeries/qtcoroutine) dependencies are too);
+every integration style reduces to getting the three `include/` directories
+onto the path and linking Qt.
+
+### Git submodule (recommended)
+
+```sh
+git submodule add https://github.com/Goeries/qsnmp.git external/qsnmp
+git -C external/qsnmp submodule update --init   # pulls asn1 + qtcoroutine
+```
+
+```cmake
+add_subdirectory(external/qsnmp)
+target_link_libraries(myapp PRIVATE qsnmp::qsnmp)
+```
+
+### FetchContent
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(qsnmp
+    GIT_REPOSITORY https://github.com/Goeries/qsnmp.git
+    GIT_SUBMODULES_RECURSE ON
+)
+FetchContent_MakeAvailable(qsnmp)
+
+target_link_libraries(myapp PRIVATE qsnmp::qsnmp)
+```
+
+Both set up include paths, C++23 and the Qt6 Core/Network dependencies
+transitively. SNMPv3 privacy (AES/DES) additionally needs OpenSSL —
+controlled by `QSNMP_WITH_PRIVACY` (default: auto-detect; without it the
+library still builds and serves noAuthNoPriv/authNoPriv).
+
 ## Requirements
 
 - C++23 — GCC >= 14.2 (Clang 18 with libstdc++ lacks `std::expected`)
 - Qt 6 (Core, Network; Test for the test suite)
 - CMake 3.22+
+- OpenSSL 3.x (optional, for SNMPv3 privacy)
 
 ## Building
 

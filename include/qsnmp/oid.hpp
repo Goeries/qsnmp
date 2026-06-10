@@ -31,10 +31,10 @@ public:
 
     // Parse dotted notation ("1.3.6.1.2.1.1.1.0") — STRICT: nullopt unless
     // the result is an X.660-valid, encodable OID (>= 2 arcs, first <= 2,
-    // ...). Walk roots / GetNext cursors that are legitimately partial
-    // (e.g. "1") go through cursor() instead.
+    // ...). Subtree prefixes that are legitimately partial (e.g. "1") go
+    // through prefix() instead.
     static std::optional<Oid> fromString(std::string_view dotted) {
-        auto oid = cursor(dotted);
+        auto oid = prefix(dotted);
         if (!oid || !oid->isValid())
             return std::nullopt;
         return oid;
@@ -44,11 +44,12 @@ public:
         return fromString(std::string_view(latin1.constData(), static_cast<std::size_t>(latin1.size())));
     }
 
-    // Relaxed parse for walk roots and GetNext cursors: any >= 1 dotted arcs
-    // ("1", "1.3"). The result may not be encodable as a varbind name
-    // (isValid() can be false) — it is a traversal position, not an object
-    // name. Receive-side liberality for such cursors is unaffected.
-    static std::optional<Oid> cursor(std::string_view dotted) {
+    // Relaxed parse for subtree PREFIXES — walk roots, GetNext cursors, MIB
+    // registration roots: any >= 1 dotted arcs ("1", "1.3"). The result may
+    // not be encodable as a varbind name (isValid() can be false) — it names
+    // a position in the tree, not an object. Receive-side liberality for
+    // such OIDs in requests is unaffected.
+    static std::optional<Oid> prefix(std::string_view dotted) {
         if (dotted.empty())
             return std::nullopt;
         std::vector<quint64> arcs;
@@ -74,9 +75,9 @@ public:
         }
         return Oid(std::move(arcs));
     }
-    static std::optional<Oid> cursor(QStringView dotted) {
+    static std::optional<Oid> prefix(QStringView dotted) {
         const QByteArray latin1 = dotted.toLatin1();
-        return cursor(std::string_view(latin1.constData(), static_cast<std::size_t>(latin1.size())));
+        return prefix(std::string_view(latin1.constData(), static_cast<std::size_t>(latin1.size())));
     }
 
     [[nodiscard]] QString toString() const {

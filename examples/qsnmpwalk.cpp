@@ -87,9 +87,9 @@ int main(int argc, char ** argv) {
 
     const QString rootArg = args.size() > 1 ? args[1] : QStringLiteral("1.3.6.1.2.1");
     // A walk root is a subtree PREFIX, not an object instance — "1" (walk
-    // everything) is legitimate, which is exactly what Oid::cursor() parses
+    // everything) is legitimate, which is exactly what Oid::prefix() parses
     // (Oid::fromString() is strict and would refuse it).
-    const auto root = Oid::cursor(rootArg);
+    const auto root = Oid::prefix(rootArg);
     if (!root) {
         std::fprintf(stderr, "qsnmpwalk: invalid root OID '%s'\n", qPrintable(rootArg));
         return 1;

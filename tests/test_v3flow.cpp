@@ -434,6 +434,15 @@ private slots:
         QCOMPARE(second->boots(), quint32(2));
     }
 
+    void engineIdentityEphemeralMode() {
+        auto a = QSnmpEngineIdentity::ephemeral();
+        auto b = QSnmpEngineIdentity::ephemeral();
+        QCOMPARE(a.boots(), quint32(1));
+        QCOMPARE(a.engineId().size(), 13);
+        QVERIFY(a.engineId() != b.engineId()); // fresh identity per instance
+        QVERIFY(a.inTimeWindow(1, a.engineTime()));
+    }
+
     void engineIdentityRefusesWithoutPersistence() {
         const auto load = [] { return std::optional<QSnmpEngineIdentity::State>{}; };
         const auto saveFails = [](const QSnmpEngineIdentity::State &) { return false; };

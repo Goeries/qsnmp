@@ -71,6 +71,80 @@ private slots:
         mib.insert(arc(".9.0"), Value::oid(arc(".1.0")));
         mib.insertWritable(arc(".10.0"), Value::integer(0));
 
+        // Constraint-bearing objects for the V2-SET-2 residual validation
+        // steps, under a SEPARATE arc (…99999.2) so the walk-count
+        // assertions over …99999.1 stay untouched.
+        const auto carc = [](const char * suffix) {
+            const std::string dotted = std::string("1.3.6.1.4.1.99999.2") + suffix;
+            auto parsed = Oid::fromString(dotted);
+            Q_ASSERT(parsed);
+            return *parsed;
+        };
+        using WH = QSnmpMibRegistry::WriteHandler;
+        // .1.0 length-constrained string (<= 8 octets) [V2-SET-2 step 4],
+        // with a working undo so the commitFailed rollback contract is
+        // testable [V2-SET-5].
+        m_constrainedString = QByteArrayLiteral("short");
+        mib.insert(
+            carc(".1.0"), [this] { return Value::octetString(m_constrainedString); },
+            WH{Value::Type::OctetString,
+               [](const Value & v) -> std::expected<void, ErrorStatus> {
+                   if (v.octetString()->size() > 8)
+                       return std::unexpected(ErrorStatus::WrongLength);
+                   return {};
+               },
+               [this](const Value & v) {
+                   m_previousString = m_constrainedString;
+                   m_constrainedString = *v.octetString();
+                   return true;
+               },
+               [this] {
+                   m_constrainedString = m_previousString;
+                   return true;
+               }});
+        // .2.0 range-constrained int (1..100) [V2-SET-2 step 6]
+        mib.insert(
+            carc(".2.0"), [this] { return Value::integer(m_constrainedInt); },
+            WH{Value::Type::Integer,
+               [](const Value & v) -> std::expected<void, ErrorStatus> {
+                   if (*v.integer() < 1 || *v.integer() > 100)
+                       return std::unexpected(ErrorStatus::WrongValue);
+                   return {};
+               },
+               [this](const Value & v) {
+                   m_constrainedInt = *v.integer();
+                   return true;
+               },
+               {}});
+        // .3.0 consistency-gated int (even values only) [V2-SET-2 step 10]
+        mib.insert(
+            carc(".3.0"), [this] { return Value::integer(m_evenInt); },
+            WH{Value::Type::Integer,
+               [](const Value & v) -> std::expected<void, ErrorStatus> {
+                   if (*v.integer() % 2 != 0)
+                       return std::unexpected(ErrorStatus::InconsistentValue);
+                   return {};
+               },
+               [this](const Value & v) {
+                   m_evenInt = *v.integer();
+                   return true;
+               },
+               {}});
+        // .4.0 commit always fails [V2-SET-5]
+        mib.insert(
+            carc(".4.0"), [] { return Value::integer(0); },
+            WH{Value::Type::Integer, {}, [](const Value &) { return false; }, {}});
+        // .5.0 commits, but undo fails [V2-SET-6]
+        mib.insert(
+            carc(".5.0"), [] { return Value::integer(0); },
+            WH{Value::Type::Integer, {}, [](const Value &) { return true; }, [] { return false; }});
+        // .6.0 reader that throws -> genErr [V2-GET-4]
+        mib.insert(carc(".6.0"), QSnmpMibRegistry::SyncReader([]() -> Value { throw std::runtime_error("boom"); }));
+        // .7.0 commits with NO undo fn — the task #17 misreport probe
+        mib.insert(
+            carc(".7.0"), [] { return Value::integer(0); },
+            WH{Value::Type::Integer, {}, [](const Value &) { return true; }, {}});
+
         const auto started = m_agent->start();
         QVERIFY2(started.has_value(), qPrintable(started ? QString() : started.error()));
         QVERIFY(m_agent->localPort() != 0);
@@ -209,6 +283,83 @@ private slots:
         expect(r, {a(".10.0")});
     }
 
+    // --- V2-SET-2 residual validation steps via constraint objects ---
+    static QByteArray c(const char * suffix) {
+        return QByteArray("1.3.6.1.4.1.99999.2") + suffix;
+    }
+    void setWrongLength() { // step 4
+        expect(manager(QStringLiteral("2c"), {"set", c(".1.0"), "s:much-too-long-for-8"}),
+               {"ERROR status=8(wrongLength) index=1"});
+    }
+    void setWrongValue() { // step 6
+        expect(manager(QStringLiteral("2c"), {"set", c(".2.0"), "i:999"}), {"ERROR status=10(wrongValue) index=1"});
+    }
+    void setInconsistentValue() { // step 10
+        expect(manager(QStringLiteral("2c"), {"set", c(".3.0"), "i:7"}),
+               {"ERROR status=12(inconsistentValue) index=1"});
+    }
+    void setCommitFailed() { // V2-SET-5
+        expect(manager(QStringLiteral("2c"), {"set", c(".4.0"), "i:1"}), {"ERROR status=14(commitFailed) index=1"});
+    }
+    void setCommitFailedUndoesEarlierBinding() { // V2-SET-5 as-if-simultaneous
+        // First binding (constrained string, valid) would commit; second
+        // fails -> whole Set fails and the first is rolled back.
+        const CliResult r = manager(QStringLiteral("2c"), {"set", c(".1.0"), "s:rolled", c(".4.0"), "i:1"});
+        expect(r, {"ERROR status=14(commitFailed) index=2"});
+        expect(manager(QStringLiteral("2c"), {"get", c(".1.0")}), {"OctetString: short"}); // unchanged
+    }
+    void setMissingUndoReportsUndoFailed() { // V2-SET-6: absent undo fn
+        // .7.0 commits (no undo available), .4.0 then fails commit. The
+        // rollback is impossible -> RFC 3416 §4.2.5 demands undoFailed(15)
+        // with error-index 0 (also the WriteHandler doc's contract) — and
+        // mutated state is correct under undoFailed by definition.
+        const CliResult r = manager(QStringLiteral("2c"), {"set", c(".7.0"), "i:1", c(".4.0"), "i:1"});
+        QCOMPARE(r.exitCode, 0);
+        expect(r, {"ERROR status=15(undoFailed) index=0"});
+    }
+
+    void setUndoFailed() { // V2-SET-6: error-index 0
+        // .5.0 commits (undo broken), then .4.0 fails commit -> rollback of
+        // .5.0 fails -> undoFailed with error-index 0.
+        expect(manager(QStringLiteral("2c"), {"set", c(".5.0"), "i:1", c(".4.0"), "i:1"}),
+               {"ERROR status=15(undoFailed) index=0"});
+    }
+    void setValidatedCommitWorks() { // happy path through a WriteHandler
+        expect(manager(QStringLiteral("2c"), {"set", c(".2.0"), "i:42"}), {"Integer32: 42"});
+        expect(manager(QStringLiteral("2c"), {"get", c(".2.0")}), {"Integer32: 42"});
+    }
+
+    // --- CX-7 mapping for the richer statuses, live on v1 ---
+    void v1MapsWrongLengthToBadValue() {
+        expect(manager(QStringLiteral("1"), {"set", c(".1.0"), "s:much-too-long-for-8"}),
+               {"ERROR status=3(badValue) index=1"});
+    }
+    void v1MapsCommitFailedToGenErr() {
+        expect(manager(QStringLiteral("1"), {"set", c(".4.0"), "i:1"}), {"ERROR status=5(genErr) index=1"});
+    }
+
+    // --- V2-GET-4: reader failure -> genErr with index ---
+    void throwingReaderIsGenErr() {
+        expect(manager(QStringLiteral("2c"), {"get", c(".6.0")}), {"ERROR status=5(genErr) index=1"});
+        // and the agent survives to serve the next request
+        expect(manager(QStringLiteral("2c"), {"get", a(".1.0")}), {"OctetString: qsnmp interop fixture"});
+    }
+
+    // --- V2-BULK-3: multi-repeater row-major interleave, live ---
+    void getBulkMultiRepeaterInterleave() {
+        const CliResult r = manager(QStringLiteral("2c"), {"getbulk", "0", "3", a(".1"), a(".4")});
+        QCOMPARE(r.exitCode, 0);
+        // iteration-major: (succ1 of R1, succ1 of R2), (succ2 of R1, ...)
+        const QList<QByteArray> order{a(".1.0"), a(".4.0"), a(".2.0"), a(".5.0"), a(".3.0"), a(".6.0")};
+        qsizetype pos = -1;
+        for (const QByteArray & oidStr : order) {
+            const qsizetype at = r.output.indexOf(oidStr + " = ");
+            QVERIFY2(at > pos, qPrintable(QStringLiteral("%1 out of row-major order:\n%2")
+                                              .arg(QString::fromUtf8(oidStr), QString::fromUtf8(r.output))));
+            pos = at;
+        }
+    }
+
     // --- RB-3: unknown community -> silent drop + auth-failure hook ---
     void wrongCommunityDropped() {
         const quint64 before = m_agent->stats().authenticationFailures;
@@ -243,6 +394,10 @@ private:
 
     std::unique_ptr<QSnmpAgent> m_agent;
     int m_authFailures = 0;
+    QByteArray m_constrainedString;
+    QByteArray m_previousString;
+    qint32 m_constrainedInt = 50;
+    qint32 m_evenInt = 2;
 };
 
 QTEST_GUILESS_MAIN(TestInteropAgent)
