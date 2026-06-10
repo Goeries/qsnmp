@@ -61,11 +61,10 @@ struct usm_security_parameters {
 } // namespace qsnmp::wire
 ```
 
-Public layer additions: `Version::V3 = 3`; a `V3Message`-or-extended-`Message`
-decision deferred to implementation review (leaning: separate `qsnmp::V3Message`
-with `scopedPdu()` accessors, since community-based `Message` and v3 share no
-header fields; `peekRequestId` gains a v3 branch only if the transport needs
-pre-auth correlation — msgID lives at a fixed shallow position, same technique).
+Public layer additions: `Version::V3 = 3` and the separate `qsnmp::V3Message`
+with `scopedPdu()` accessors (community-based `Message` and v3 share no header
+fields). v3 transport correlation uses the delivered `peekMsgId` — see
+Resolved decision 4.
 
 ## Crypto plan
 
@@ -100,8 +99,12 @@ pre-auth correlation — msgID lives at a fixed shallow position, same technique
   IV = engineBoots(4,BE) || engineTime(4,BE) || salt(8). Default provider, no
   legacy issues. AES-192/256 (Blumenthal vs Reeder key-extension ambiguity)
   explicitly OUT of scope for v1 — documented, not implemented.
-- Salt: 64-bit counter seeded once, incremented per message (never reused
-  under one key), per RFC 3414 §8.1.1.1 / RFC 3826 §3.1.2.1.
+- Salt: 64-bit counter, never reused under one key (RFC 3414 §8.1.1.1 /
+  RFC 3826 §3.1.2.1). OWNERSHIP (seam decision with manager): the flow
+  layer's UsmContext owns and persists the counter; usm::encryptScopedPdu /
+  encryptInMessage take it BY REFERENCE, consume the current value and
+  increment exactly once on success — the codec never stores it, the flow
+  layer never constructs IVs. Same shape on the agent's authoritative side.
 
 ## Test plan
 - Key-localization KATs: tests/data/rfc3414_usm_kats.txt — RFC A.3/A.5

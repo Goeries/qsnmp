@@ -23,18 +23,56 @@
 #include <utility>
 
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QRandomGenerator>
 #include <QtCore/QString>
 
 #include <asn1/reader.hpp>
 
+#include <qsnmp/crypto.hpp>
 #include <qsnmp/message.hpp>
 #include <qsnmp/transport.hpp>
+#include <qsnmp/usm.hpp>
+#include <qsnmp/v3message.hpp>
 
 namespace qsnmp {
 
 // The shallow-peek family (peekRequestId, peekCommunity, peekMsgId) lives in
 // the codec layer (qsnmp/message.hpp, included above) — same signatures and
 // semantics as the interim versions that briefly lived here.
+
+// ------------------------------------------------------------------
+// QSnmpV3User — USM credentials for an SNMPv3 session
+// ------------------------------------------------------------------
+//
+// Setting QSnmpSessionConfig::v3User switches the session to SNMPv3: the
+// flow layer performs engine discovery (RFC 3414 §4), timeliness
+// synchronization (§2.3), msgID correlation, signing/verification and (with
+// QSNMP_WITH_PRIVACY) encryption automatically. Passwords are localized to
+// the discovered engine per RFC 3414 A.2; the privacy key derives via the
+// AUTH protocol's hash, as the RFC specifies.
+struct QSnmpV3User {
+    QByteArray userName;
+    usm::AuthProtocol authProtocol = usm::AuthProtocol::None;
+    QByteArray authPassword;
+    usm::PrivProtocol privProtocol = usm::PrivProtocol::None;
+    QByteArray privPassword;
+    SecurityLevel securityLevel = SecurityLevel::NoAuthNoPriv;
+
+    // nullopt when coherent; otherwise a description of the problem.
+    [[nodiscard]] std::optional<QString> validate() const {
+        if (userName.isEmpty())
+            return QStringLiteral("v3 user name is empty");
+        if (securityLevel != SecurityLevel::NoAuthNoPriv && authProtocol == usm::AuthProtocol::None)
+            return QStringLiteral("security level requires an authentication protocol");
+        if (securityLevel == SecurityLevel::AuthPriv) {
+            if (privProtocol == usm::PrivProtocol::None)
+                return QStringLiteral("authPriv requires a privacy protocol");
+            if (!crypto::privacyCompiled)
+                return QStringLiteral("authPriv requested but qsnmp was built without QSNMP_WITH_PRIVACY");
+        }
+        return std::nullopt;
+    }
+};
 
 // ------------------------------------------------------------------
 // QSnmpError
@@ -94,6 +132,7 @@ public:
         Decode,     // request would not encode, or response would not decode
         AgentError, // Response-PDU with error-status != noError
         Mismatch,   // decoded fine, but is not a valid response to the request
+        Security,   // v3: USM Report (wrong digest, unknown user, ...) or credential problem
     };
 
     QSnmpError() = default;
@@ -131,6 +170,16 @@ public:
         QSnmpError err;
         err.m_kind = Kind::Mismatch;
         err.m_text = std::move(text);
+        return err;
+    }
+
+    // v3 security failures. `stat` identifies the usmStats counter when the
+    // error came from a Report-PDU (nullopt for local credential problems).
+    [[nodiscard]] static QSnmpError security(QString text, std::optional<usm::UsmStat> stat = std::nullopt) {
+        QSnmpError err;
+        err.m_kind = Kind::Security;
+        err.m_text = std::move(text);
+        err.m_usmStat = stat;
         return err;
     }
 
@@ -175,6 +224,12 @@ public:
         return m_errorOid;
     }
 
+    // Kind::Security details: which usmStats counter the agent reported
+    // (nullopt for local credential problems or non-Report security errors).
+    [[nodiscard]] const std::optional<usm::UsmStat> & usmStat() const {
+        return m_usmStat;
+    }
+
 private:
     Kind m_kind = Kind::Mismatch;
     QString m_text;
@@ -183,6 +238,7 @@ private:
     ErrorStatus m_status = ErrorStatus::NoError;
     qint32 m_errorIndex = 0;
     std::optional<Oid> m_errorOid;
+    std::optional<usm::UsmStat> m_usmStat;
 };
 
 template<typename T>
@@ -194,10 +250,15 @@ using SnmpResult = std::expected<T, QSnmpError>;
 
 struct QSnmpSessionConfig {
     Endpoint target; // port 0 means the SNMP default, 161
-    Version version = Version::V2c;
+    Version version = Version::V2c; // community sessions; ignored when v3User is set
     QByteArray community = QByteArrayLiteral("public");
     QSnmpRetryPolicy retry{};                         // 1 s × 3 retries
     QHostAddress bindAddress = QHostAddress::AnyIPv4; // local bind of the transport socket
+    // Setting this switches the session to SNMPv3/USM — engine discovery,
+    // timeliness sync, signing and (with QSNMP_WITH_PRIVACY) encryption are
+    // automatic. `version` and `community` are then unused.
+    std::optional<QSnmpV3User> v3User;
+    QByteArray contextName; // v3 contextName (default: the empty context)
 };
 
 struct QSnmpWalkOptions {
@@ -217,10 +278,14 @@ class QSnmpSession {
 public:
     explicit QSnmpSession(QSnmpSessionConfig config)
         : m_config(std::move(config)),
-          m_transport(peekRequestId) {
+          // v3 correlates by the plaintext msgID (the inner request-id may
+          // be encrypted); v1/v2c by the PDU request-id.
+          m_transport(m_config.v3User ? QSnmpTransport::CorrelationIdPeek(peekMsgId)
+                                      : QSnmpTransport::CorrelationIdPeek(peekRequestId)) {
         if (m_config.target.port == 0)
             m_config.target.port = 161;
         m_uptime.start();
+        m_engine.salt = QRandomGenerator::global()->generate64();
     }
 
     // Binds the transport socket. Lazily called by the first request;
@@ -367,10 +432,12 @@ private:
     }
 
     // The shared verb core: allocate id, encode, send with retries, decode
-    // once, check, map errors.
+    // once, check, map errors. Routes to the v3 flow when configured.
     QtCoroutine::QTask<SnmpResult<QList<VarBind>>> request(Pdu pdu, std::stop_token st) {
         if (auto opened = open(); !opened)
             co_return std::unexpected(opened.error());
+        if (m_config.v3User)
+            co_return co_await requestV3(std::move(pdu), st);
 
         pdu.requestId = m_transport.allocateRequestId();
         const Message msg{m_config.version, m_config.community, pdu};
@@ -423,20 +490,314 @@ private:
             return std::unexpected(
                 QSnmpError::mismatch(QStringLiteral("response community does not match session community")));
 
-        if (p->errorStatus != ErrorStatus::NoError) {
-            // Values in an error response are ignored [compliance CC-7];
-            // resolve the 1-based error-index against what we sent [CC-4].
+        return takeResult(*p, sent);
+    }
+
+    // Shared error-status tail (v1/v2c and v3 paths): values in an error
+    // response are ignored [compliance CC-7]; the 1-based error-index is
+    // resolved against what we sent [CC-4].
+    static SnmpResult<QList<VarBind>> takeResult(Pdu & response, const Pdu & sent) {
+        if (response.errorStatus != ErrorStatus::NoError) {
             std::optional<Oid> oid;
-            if (p->errorIndex >= 1 && p->errorIndex <= sent.varbinds.size())
-                oid = sent.varbinds[p->errorIndex - 1].oid;
-            return std::unexpected(QSnmpError::fromAgent(p->errorStatus, p->errorIndex, std::move(oid)));
+            if (response.errorIndex >= 1 && response.errorIndex <= sent.varbinds.size())
+                oid = sent.varbinds[response.errorIndex - 1].oid;
+            return std::unexpected(QSnmpError::fromAgent(response.errorStatus, response.errorIndex, std::move(oid)));
         }
-        return std::move(p->varbinds);
+        return std::move(response.varbinds);
+    }
+
+    // ---- SNMPv3 flow (RFC 3414 §3.2, non-authoritative side) ---------
+
+    struct V3EngineState {
+        bool discovered = false;
+        bool timeSynced = false;
+        QByteArray engineId;
+        qint32 boots = 0;
+        qint32 timeBase = 0;     // engineTime at the moment of sync
+        QElapsedTimer sinceSync; // local extrapolation base
+        QByteArray authKey;      // localized to engineId
+        QByteArray privKey;      // localized to engineId (full Kul; usm slices)
+        quint64 salt = 0;        // monotonic; seeded randomly per session
+        qint64 peerMaxMsgSize = maxDatagramSize;
+
+        [[nodiscard]] qint32 estimatedTime() const {
+            if (!timeSynced)
+                return 0;
+            return timeBase + static_cast<qint32>(sinceSync.elapsed() / 1000);
+        }
+
+        // RFC 3414 §3.2.7b: adopt newer authoritative clock readings.
+        void updateTimeline(const UsmParameters & usm) {
+            if (usm.engineBoots > boots || (usm.engineBoots == boots && usm.engineTime > estimatedTime())) {
+                boots = usm.engineBoots;
+                timeBase = usm.engineTime;
+                sinceSync.start();
+                timeSynced = true;
+            }
+        }
+
+        void reset() {
+            *this = V3EngineState{.salt = salt}; // keep the salt counter monotonic
+        }
+    };
+
+    [[nodiscard]] SecurityLevel v3Level() const {
+        return m_config.v3User->securityLevel;
+    }
+
+    // Response filter for authenticated exchanges: accept what verifies
+    // with our key, plus the unauthenticated identity-level Reports an
+    // engine CANNOT sign (it has no user context yet). Everything else —
+    // including forged "noAuthNoPriv Response" injections — is dropped
+    // without consuming the pending request (same defense as the
+    // community filter).
+    [[nodiscard]] QSnmpTransport::ResponseFilter v3AuthFilter() const {
+        return [authKey = m_engine.authKey, proto = m_config.v3User->authProtocol](const QByteArray & datagram) {
+            if (usm::verify(datagram, authKey, proto).has_value())
+                return true;
+            const auto msg = V3Message::decode(datagram);
+            if (!msg || msg->securityLevel != SecurityLevel::NoAuthNoPriv)
+                return false;
+            const ScopedPdu * sp = msg->scopedPdu();
+            if (sp == nullptr || sp->pdu.type != PduType::Report || sp->pdu.varbinds.isEmpty())
+                return false;
+            const auto stat = usm::usmStatFromOid(sp->pdu.varbinds.first().oid);
+            return stat == usm::UsmStat::UnknownEngineIds || stat == usm::UsmStat::UnknownUserNames ||
+                   stat == usm::UsmStat::UnsupportedSecLevels;
+        };
+    }
+
+    // Sign/encrypt per `msg.securityLevel` with the session keys, enforce
+    // the negotiated size limit, send, and hand back the raw response.
+    QtCoroutine::QTask<SnmpResult<QByteArray>> exchangeV3(V3Message msg, QSnmpTransport::ResponseFilter filter,
+                                                          std::stop_token st) {
+        const QSnmpV3User & user = *m_config.v3User;
+        const qint32 msgId = msg.msgId;
+        std::expected<QByteArray, Error> bytes;
+        if (msg.securityLevel == SecurityLevel::AuthPriv) {
+            // The salt counter is owned here (flow layer) and consumed +
+            // incremented inside encryptInMessage — never reused under a key.
+            if (auto enc = usm::encryptInMessage(msg, m_engine.privKey, user.privProtocol, m_engine.salt); !enc) {
+                co_return std::unexpected(QSnmpError::security(enc.error().text()));
+            }
+        }
+        if (msg.securityLevel != SecurityLevel::NoAuthNoPriv)
+            bytes = usm::encodeSigned(std::move(msg), m_engine.authKey, user.authProtocol);
+        else
+            bytes = msg.encode();
+        if (!bytes)
+            co_return std::unexpected(QSnmpError::fromDecode(bytes.error()));
+        if (bytes->size() > m_engine.peerMaxMsgSize)
+            co_return std::unexpected(QSnmpError::fromTransport(QSnmpTransportError{
+                TransportErrorKind::MessageTooLarge,
+                QStringLiteral("encoded message (%1 bytes) exceeds the peer's msgMaxSize (%2)")
+                    .arg(bytes->size())
+                    .arg(m_engine.peerMaxMsgSize),
+                0}));
+
+        auto raw = co_await m_transport.sendRequest(*bytes, m_config.target, msgId, m_config.retry, st,
+                                                    std::move(filter));
+        if (!raw)
+            co_return std::unexpected(QSnmpError::fromTransport(std::move(raw.error())));
+        co_return std::move(*raw);
+    }
+
+    // Engine discovery (RFC 3414 §4) and timeliness sync (§2.3). Cached;
+    // cheap on every request after the first.
+    QtCoroutine::QTask<SnmpResult<void>> ensureEngine(std::stop_token st) {
+        const QSnmpV3User & user = *m_config.v3User;
+
+        if (!m_engine.discovered) {
+            // Step 1: noAuthNoPriv probe with an empty engineID; the
+            // engine answers with an (unauthenticated, unsigned by
+            // necessity) Report carrying usmStatsUnknownEngineIDs and its
+            // snmpEngineID in the security parameters.
+            V3Message probe;
+            probe.msgId = m_transport.allocateRequestId();
+            probe.reportable = true;
+            ScopedPdu sp;
+            sp.pdu.type = PduType::GetRequest;
+            sp.pdu.requestId = m_transport.allocateRequestId();
+            probe.scopedPduData = std::move(sp);
+
+            auto raw = co_await exchangeV3(std::move(probe), {}, st);
+            if (!raw)
+                co_return std::unexpected(raw.error());
+            const auto resp = V3Message::decode(*raw);
+            if (!resp)
+                co_return std::unexpected(QSnmpError::fromDecode(resp.error()));
+            const ScopedPdu * rsp = resp->scopedPdu();
+            if (rsp == nullptr || rsp->pdu.type != PduType::Report || resp->usm.engineId.isEmpty())
+                co_return std::unexpected(QSnmpError::security(
+                    QStringLiteral("engine discovery failed: expected a Report carrying the engine ID")));
+            m_engine.engineId = resp->usm.engineId;
+            m_engine.peerMaxMsgSize = std::min<qint64>(maxDatagramSize, resp->msgMaxSize);
+            if (user.authProtocol != usm::AuthProtocol::None) {
+                m_engine.authKey =
+                    usm::localizedKeyFromPassword(user.authPassword, m_engine.engineId, user.authProtocol);
+                if (user.privProtocol != usm::PrivProtocol::None)
+                    m_engine.privKey =
+                        usm::localizedKeyFromPassword(user.privPassword, m_engine.engineId, user.authProtocol);
+            }
+            m_engine.discovered = true;
+            // Some engines already report their clock here; adopt it.
+            m_engine.updateTimeline(resp->usm);
+        }
+
+        if (user.securityLevel != SecurityLevel::NoAuthNoPriv && !m_engine.timeSynced) {
+            // Step 2: an authenticated request with boots/time = 0. The
+            // engine answers with a SIGNED usmStatsNotInTimeWindows Report
+            // (it knows the user key) carrying its real boots/time — or,
+            // if its own boots is still 0, with a normal Response.
+            V3Message sync;
+            sync.msgId = m_transport.allocateRequestId();
+            sync.reportable = true;
+            sync.securityLevel = SecurityLevel::AuthNoPriv; // priv needs boots/time for the IV
+            sync.usm.engineId = m_engine.engineId;
+            sync.usm.userName = user.userName;
+            ScopedPdu sp;
+            sp.contextEngineId = m_engine.engineId;
+            sp.contextName = m_config.contextName;
+            sp.pdu.type = PduType::GetRequest;
+            sp.pdu.requestId = m_transport.allocateRequestId();
+            sync.scopedPduData = std::move(sp);
+
+            auto raw = co_await exchangeV3(std::move(sync), v3AuthFilter(), st);
+            if (!raw)
+                co_return std::unexpected(raw.error());
+            const auto resp = V3Message::decode(*raw);
+            if (!resp)
+                co_return std::unexpected(QSnmpError::fromDecode(resp.error()));
+            const ScopedPdu * rsp = resp->scopedPdu();
+            if (rsp == nullptr)
+                co_return std::unexpected(
+                    QSnmpError::security(QStringLiteral("time synchronization failed: unusable reply")));
+            if (rsp->pdu.type == PduType::Report) {
+                const auto stat = rsp->pdu.varbinds.isEmpty()
+                                      ? std::optional<usm::UsmStat>{}
+                                      : usm::usmStatFromOid(rsp->pdu.varbinds.first().oid);
+                if (stat != usm::UsmStat::NotInTimeWindows)
+                    co_return std::unexpected(reportError(stat));
+            }
+            m_engine.boots = resp->usm.engineBoots;
+            m_engine.timeBase = resp->usm.engineTime;
+            m_engine.sinceSync.start();
+            m_engine.timeSynced = true;
+        }
+        co_return {};
+    }
+
+    [[nodiscard]] static QSnmpError reportError(std::optional<usm::UsmStat> stat) {
+        const QString name = [&] {
+            if (!stat)
+                return QStringLiteral("unrecognized Report-PDU");
+            switch (*stat) {
+            case usm::UsmStat::UnsupportedSecLevels:
+                return QStringLiteral("usmStatsUnsupportedSecLevels");
+            case usm::UsmStat::NotInTimeWindows:
+                return QStringLiteral("usmStatsNotInTimeWindows");
+            case usm::UsmStat::UnknownUserNames:
+                return QStringLiteral("usmStatsUnknownUserNames");
+            case usm::UsmStat::UnknownEngineIds:
+                return QStringLiteral("usmStatsUnknownEngineIDs");
+            case usm::UsmStat::WrongDigests:
+                return QStringLiteral("usmStatsWrongDigests");
+            case usm::UsmStat::DecryptionErrors:
+                return QStringLiteral("usmStatsDecryptionErrors");
+            }
+            return QStringLiteral("usmStats?");
+        }();
+        return QSnmpError::security(QStringLiteral("engine reported %1").arg(name), stat);
+    }
+
+    // The v3 verb core: discovery/sync, build + protect + send, unwrap +
+    // verify the reply, map Reports — with one automatic recovery for
+    // NotInTimeWindows (resync) and one for UnknownEngineIDs (rediscover),
+    // per RFC 3414 §3.2 step 7.
+    QtCoroutine::QTask<SnmpResult<QList<VarBind>>> requestV3(Pdu pdu, std::stop_token st) {
+        const QSnmpV3User & user = *m_config.v3User;
+        if (auto bad = user.validate())
+            co_return std::unexpected(QSnmpError::security(*bad));
+
+        bool resynced = false;
+        bool rediscovered = false;
+        for (;;) {
+            if (auto engine = co_await ensureEngine(st); !engine)
+                co_return std::unexpected(engine.error());
+
+            V3Message msg;
+            msg.msgId = m_transport.allocateRequestId();
+            msg.reportable = true;
+            msg.securityLevel = user.securityLevel;
+            msg.usm.engineId = m_engine.engineId;
+            msg.usm.engineBoots = m_engine.boots;
+            msg.usm.engineTime = m_engine.estimatedTime();
+            msg.usm.userName = user.userName;
+            pdu.requestId = m_transport.allocateRequestId();
+            msg.scopedPduData = ScopedPdu{m_engine.engineId, m_config.contextName, pdu};
+
+            auto filter = user.securityLevel != SecurityLevel::NoAuthNoPriv ? v3AuthFilter()
+                                                                            : QSnmpTransport::ResponseFilter{};
+            auto raw = co_await exchangeV3(std::move(msg), std::move(filter), st);
+            if (!raw)
+                co_return std::unexpected(raw.error());
+            auto resp = V3Message::decode(*raw);
+            if (!resp)
+                co_return std::unexpected(QSnmpError::fromDecode(resp.error()));
+            if (resp->isEncrypted()) {
+                if (auto dec = usm::decryptInMessage(*resp, m_engine.privKey, user.privProtocol); !dec)
+                    co_return std::unexpected(QSnmpError::security(dec.error().text(),
+                                                                   usm::UsmStat::DecryptionErrors));
+            }
+            const ScopedPdu * sp = resp->scopedPdu();
+            if (sp == nullptr)
+                co_return std::unexpected(QSnmpError::mismatch(QStringLiteral("v3 reply carries no ScopedPDU")));
+
+            if (sp->pdu.type == PduType::Report) {
+                const auto stat = sp->pdu.varbinds.isEmpty() ? std::optional<usm::UsmStat>{}
+                                                             : usm::usmStatFromOid(sp->pdu.varbinds.first().oid);
+                if (stat == usm::UsmStat::NotInTimeWindows && !resynced) {
+                    // Signed Report (the filter verified it): adopt the
+                    // engine's clock and retry once.
+                    m_engine.boots = resp->usm.engineBoots;
+                    m_engine.timeBase = resp->usm.engineTime;
+                    m_engine.sinceSync.start();
+                    m_engine.timeSynced = true;
+                    resynced = true;
+                    continue;
+                }
+                if (stat == usm::UsmStat::UnknownEngineIds && !rediscovered) {
+                    m_engine.reset(); // engine restarted with a new identity
+                    rediscovered = true;
+                    continue;
+                }
+                co_return std::unexpected(reportError(stat));
+            }
+
+            if (sp->pdu.type != PduType::Response)
+                co_return std::unexpected(
+                    QSnmpError::mismatch(QStringLiteral("expected a Response-PDU, got PDU type %1")
+                                             .arg(static_cast<int>(sp->pdu.type))));
+            if (sp->pdu.requestId != pdu.requestId)
+                co_return std::unexpected(
+                    QSnmpError::mismatch(QStringLiteral("response request-id %1 does not echo request %2")
+                                             .arg(sp->pdu.requestId)
+                                             .arg(pdu.requestId)));
+
+            // Verified responses keep our view of the engine fresh.
+            if (user.securityLevel != SecurityLevel::NoAuthNoPriv)
+                m_engine.updateTimeline(resp->usm);
+            m_engine.peerMaxMsgSize = std::min<qint64>(maxDatagramSize, resp->msgMaxSize);
+
+            Pdu response = sp->pdu;
+            co_return takeResult(response, pdu);
+        }
     }
 
     QSnmpSessionConfig m_config;
     QSnmpTransport m_transport;
     QElapsedTimer m_uptime;
+    V3EngineState m_engine;
 };
 
 // ------------------------------------------------------------------

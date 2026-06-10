@@ -43,9 +43,19 @@ private slots:
         // QString overload
         QCOMPARE(Oid::fromString(QStringLiteral("1.3"))->toString(), QStringLiteral("1.3"));
 
-        // Single arc parses (usable as subtree prefix) but is not X.660-valid.
-        QVERIFY(Oid::fromString("1").has_value());
-        QVERIFY(!Oid::fromString("1")->isValid());
+        // fromString is STRICT: structurally invalid OIDs are refused, so
+        // consumers never need to double-check isValid().
+        QVERIFY(!Oid::fromString("1").has_value());      // 1 arc
+        QVERIFY(!Oid::fromString("3.1").has_value());    // first arc > 2
+        QVERIFY(!Oid::fromString("1.40.1").has_value()); // second arc >= 40 with first < 2
+        QVERIFY(Oid::fromString("2.40.1").has_value());  // ...but legal when first == 2
+
+        // cursor() is the relaxed walk-root/GetNext-cursor parse.
+        QVERIFY(Oid::cursor("1").has_value());
+        QVERIFY(!Oid::cursor("1")->isValid()); // a position, not an object name
+        QCOMPARE(Oid::cursor(QStringLiteral("1.3"))->toString(), QStringLiteral("1.3"));
+        QVERIFY(!Oid::cursor("").has_value());
+        QVERIFY(!Oid::cursor("1..3").has_value());
 
         // 64-bit arc boundary: max fits, one more digit overflows.
         QVERIFY(Oid::fromString("1.3.18446744073709551615").has_value());
@@ -391,6 +401,65 @@ private slots:
         QCOMPARE(decoded.error().kind(), Error::Kind::Ber);
         QVERIFY(decoded.error().offset() >= 0);
         QVERIFY(!decoded.error().text().isEmpty());
+    }
+
+    void versionFromStringParsesCliSpellings() {
+        QCOMPARE(versionFromString(QStringLiteral("1")).value(), Version::V1);
+        QCOMPARE(versionFromString(QStringLiteral("2c")).value(), Version::V2c);
+        QCOMPARE(versionFromString(QStringLiteral("2C")).value(), Version::V2c);
+        QCOMPARE(versionFromString(QStringLiteral("3")).value(), Version::V3);
+        QCOMPARE(versionFromString(QStringLiteral("v1")).value(), Version::V1);
+        QCOMPARE(versionFromString(QStringLiteral("V2c")).value(), Version::V2c);
+        QCOMPARE(versionFromString(QStringLiteral("SNMPv3")).value(), Version::V3);
+        QCOMPARE(versionFromString(QStringLiteral(" 2c ")).value(), Version::V2c);
+        for (const char16_t * bad : {u"", u"2", u"v2", u"4", u"one", u"2c2", u"v"})
+            QVERIFY2(!versionFromString(QStringView(bad)).has_value(), qPrintable(QStringView(bad).toString()));
+    }
+
+    // ---- RFC 3417 §8: indefinite-length BER is prohibited in SNMP ---------------- //
+
+    void rejectsIndefiniteLengthMessages() {
+        // Same sysDescr GetRequest, but the outer SEQUENCE uses the
+        // indefinite form (30 80 ... 00 00). Valid X.690 BER — prohibited
+        // by the SNMP transport mapping.
+        const auto definite =
+            hexToBytes("302702010104067075626c6963a01a02021234020100020100300e300c06082b060102010101000500");
+        QByteArray indefinite = hexToBytes("3080") + definite.mid(2) + QByteArray::fromHex("0000");
+        auto r = Message::decode(indefinite);
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), Error::Kind::Semantic);
+        QVERIFY(r.error().text().contains(QStringLiteral("3417")));
+
+        // Nested indefinite (PDU a0 80 ... 00 00) inside a definite outer
+        // SEQUENCE must be caught too.
+        const auto pduBody = QByteArray::fromHex("02021234020100020100300e300c06082b060102010101000500");
+        QByteArray nested = QByteArray::fromHex("02010104067075626c6963a080") + pduBody + QByteArray::fromHex("0000");
+        QByteArray msg = QByteArray::fromHex(QByteArray("30") + QByteArray::number(nested.size(), 16)) + nested;
+        auto r2 = Message::decode(msg);
+        QVERIFY(!r2.has_value());
+        QCOMPARE(r2.error().kind(), Error::Kind::Semantic);
+        QVERIFY(r2.error().text().contains(QStringLiteral("3417")));
+
+        // The definite original still decodes, and the peeks still work on
+        // indefinite input (correlation is not a compliance verdict).
+        QVERIFY(Message::decode(definite).has_value());
+        QCOMPARE(peekRequestId(indefinite).value(), 0x1234);
+    }
+
+    // ---- peekVersion (single-socket version dispatch) ----------------------------- //
+
+    void peekVersionReadsAnyVersion() {
+        QCOMPARE(peekVersion(hexToBytes("302702010104067075626c6963a01a0202123402010002010030"
+                                        "0e300c06082b060102010101000500"))
+                     .value(),
+                 1);
+        QCOMPARE(peekVersion(hexToBytes("3032020100040770726976617465a0240203fe1dc0020100020100301730"
+                                        "15060d2b06010201041401010a00000140040a000001"))
+                     .value(),
+                 0);
+        QCOMPARE(peekVersion(hexToBytes("300e0201033009020100020100020103")).value(), 3);
+        QCOMPARE(peekVersion(QByteArray()), std::nullopt);
+        QCOMPARE(peekVersion(hexToBytes("0500")), std::nullopt);
     }
 
     // ---- peekRequestId (transport correlation fast path) ------------------------ //

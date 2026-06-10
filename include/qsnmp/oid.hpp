@@ -29,11 +29,26 @@ public:
     explicit Oid(std::vector<quint64> arcs)
         : arcs_(std::move(arcs)) {}
 
-    // Parse dotted notation ("1.3.6.1.2.1.1.1.0"). Accepts any number of
-    // arcs >= 1 so MIB subtree prefixes like "1" stay representable; X.660
-    // structural validity is a separate question (isValid(), checked again
-    // by the encoder).
+    // Parse dotted notation ("1.3.6.1.2.1.1.1.0") — STRICT: nullopt unless
+    // the result is an X.660-valid, encodable OID (>= 2 arcs, first <= 2,
+    // ...). Walk roots / GetNext cursors that are legitimately partial
+    // (e.g. "1") go through cursor() instead.
     static std::optional<Oid> fromString(std::string_view dotted) {
+        auto oid = cursor(dotted);
+        if (!oid || !oid->isValid())
+            return std::nullopt;
+        return oid;
+    }
+    static std::optional<Oid> fromString(QStringView dotted) {
+        const QByteArray latin1 = dotted.toLatin1();
+        return fromString(std::string_view(latin1.constData(), static_cast<std::size_t>(latin1.size())));
+    }
+
+    // Relaxed parse for walk roots and GetNext cursors: any >= 1 dotted arcs
+    // ("1", "1.3"). The result may not be encodable as a varbind name
+    // (isValid() can be false) — it is a traversal position, not an object
+    // name. Receive-side liberality for such cursors is unaffected.
+    static std::optional<Oid> cursor(std::string_view dotted) {
         if (dotted.empty())
             return std::nullopt;
         std::vector<quint64> arcs;
@@ -59,9 +74,9 @@ public:
         }
         return Oid(std::move(arcs));
     }
-    static std::optional<Oid> fromString(QStringView dotted) {
+    static std::optional<Oid> cursor(QStringView dotted) {
         const QByteArray latin1 = dotted.toLatin1();
-        return fromString(std::string_view(latin1.constData(), static_cast<std::size_t>(latin1.size())));
+        return cursor(std::string_view(latin1.constData(), static_cast<std::size_t>(latin1.size())));
     }
 
     [[nodiscard]] QString toString() const {
@@ -90,6 +105,15 @@ public:
     // X.660 structural constraints (also enforced by the BER encoder).
     [[nodiscard]] bool isValid() const noexcept {
         return arcs_.size() >= 2 && arcs_[0] <= 2 && (arcs_[0] == 2 || arcs_[1] < 40);
+    }
+
+    // SMI ObjectName limits (RFC 3416 §4.1): at most 128 sub-identifiers,
+    // each at most 2^32-1. Deliberately separate from isValid(): a 1-arc
+    // GetNext cursor is within these limits but not a valid encodable OID.
+    [[nodiscard]] bool withinSmiLimits() const noexcept {
+        if (arcs_.size() > 128)
+            return false;
+        return std::ranges::all_of(arcs_, [](quint64 arc) { return arc <= 0xFFFFFFFFULL; });
     }
 
     // True when this OID equals `prefix` or lies in its subtree.

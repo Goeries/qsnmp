@@ -63,8 +63,14 @@ private slots:
         config.address = QHostAddress::LocalHost;
         config.port = 0;
         config.readCommunities = {QByteArrayLiteral("public")};
+        // Write access needed so the rb12_exception_in_set case reaches
+        // RFC 3416 §4.2.5 step (3) wrongType instead of step (1) noAccess.
+        config.writeCommunities = {QByteArrayLiteral("public")};
         m_agent = std::make_unique<QSnmpAgent>(std::move(config));
         m_agent->mib().insert(oid("1.3.6.1.4.1.99999.1.2.0"), Value::integer(-12345));
+        // Writable target for the rb12_exception_in_set wrongType case.
+        m_agent->mib().insertWritable(oid("1.3.6.1.4.1.99999.1.3.0"),
+                                      Value::octetString(QByteArrayLiteral("writable")));
         const auto started = m_agent->start();
         QVERIFY2(started.has_value(), qPrintable(started ? QString() : started.error()));
 
@@ -83,17 +89,15 @@ private slots:
     // test FAILS when they start passing, forcing removal from this map
     // (QEXPECT_FAIL semantics over the aggregated loop).
     void corpusNeverAnswered() {
-        const QMap<QString, QString> knownDeviations{
-            {QStringLiteral("rb6_oid_200_subids.bin"), QStringLiteral("task #14")},
-            {QStringLiteral("rb6_oid_subid_over_2_32.bin"), QStringLiteral("task #14")},
-            {QStringLiteral("rb5_indefinite_length.bin"), QStringLiteral("task #15")},
-        };
+        // rb6_* removed 2026-06-10: fixed by task #14 (Oid::withinSmiLimits
+        // in the agent drop path and Message::validate's encode path).
+        const QMap<QString, QString> knownDeviations;
 
         QStringList failures;
         for (qsizetype i = 0; i < m_cases.size(); ++i) {
             const QJsonObject entry = m_cases[i].toObject();
             const QString file = entry[QStringLiteral("file")].toString();
-            const bool answerAllowed = entry[QStringLiteral("expect")].toString() == QStringLiteral("answer-allowed");
+            const QString expect = entry[QStringLiteral("expect")].toString();
             QFile payload(m_dir.filePath(file));
             QVERIFY(payload.open(QIODevice::ReadOnly));
             const QByteArray attack = payload.readAll();
@@ -103,7 +107,7 @@ private slots:
             sendToAgent(canary(canaryId));
 
             const QList<QByteArray> replies = collectReplies();
-            QString problem = checkReplies(replies, canaryId, answerAllowed);
+            QString problem = checkReplies(replies, canaryId, expect);
             if (!problem.isEmpty() && replies.size() >= 2)
                 m_extraAnswers += replies.size() - 1; // corpus answers (counted for stats)
 
@@ -176,13 +180,35 @@ private:
             replies.append(m_socket.receiveDatagram().data());
     }
 
-    QString checkReplies(const QList<QByteArray> & replies, qint32 canaryId, bool answerAllowed) {
+    QString checkReplies(const QList<QByteArray> & replies, qint32 canaryId, const QString & expect) {
         if (replies.isEmpty())
             return QStringLiteral("agent did not answer the canary (hung or dropped valid request)");
-        if (replies.size() > 1 && !(answerAllowed && replies.size() == 2))
-            return QStringLiteral("%1 datagrams received — corpus datagram was answered").arg(replies.size());
-        if (answerAllowed && replies.size() == 2)
+
+        if (expect == QStringLiteral("error-response")) {
+            // The corpus datagram itself must be answered with an
+            // error-status Response (team ruling: wrongType for Set-class
+            // exception-marker values), then the canary.
+            if (replies.size() != 2)
+                return QStringLiteral("expected error response + canary, got %1 datagram(s)").arg(replies.size());
+            const auto first = Message::decode(replies.first());
+            const Pdu * firstPdu = first ? std::get_if<Pdu>(&first->pdu) : nullptr;
+            if (!firstPdu || firstPdu->type != PduType::Response || firstPdu->errorStatus != ErrorStatus::WrongType)
+                return QStringLiteral("expected wrongType(7) error response, got %1")
+                    .arg(!first      ? QStringLiteral("undecodable reply")
+                         : !firstPdu ? QStringLiteral("non-Pdu message")
+                                     : QStringLiteral("pdu-type=%1 error-status=%2 error-index=%3")
+                                           .arg(int(firstPdu->type))
+                                           .arg(int(firstPdu->errorStatus))
+                                           .arg(firstPdu->errorIndex));
             m_extraAnswers += 1;
+        } else if (expect == QStringLiteral("answer-allowed")) {
+            if (replies.size() > 2)
+                return QStringLiteral("%1 datagrams received").arg(replies.size());
+            if (replies.size() == 2)
+                m_extraAnswers += 1;
+        } else if (replies.size() > 1) { // strict discard expectation
+            return QStringLiteral("%1 datagrams received — corpus datagram was answered").arg(replies.size());
+        }
         const auto decoded = Message::decode(replies.last());
         if (!decoded)
             return QStringLiteral("canary response does not decode");

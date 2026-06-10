@@ -67,10 +67,8 @@ int main(int argc, char ** argv) {
     if (args.size() < 2)
         parser.showHelp(1);
 
-    Version version = Version::V2c;
-    if (parser.value("version") == QLatin1String("1"))
-        version = Version::V1;
-    else if (parser.value("version") != QLatin1String("2c")) {
+    const auto version = versionFromString(parser.value("version"));
+    if (!version || *version == Version::V3) { // v3 sessions arrive with task #12
         std::fprintf(stderr, "qsnmpget: unsupported version '%s' (use 1 or 2c)\n", qPrintable(parser.value("version")));
         return 1;
     }
@@ -83,8 +81,8 @@ int main(int argc, char ** argv) {
 
     QList<Oid> oids;
     for (qsizetype i = 1; i < args.size(); ++i) {
-        auto oid = Oid::fromString(args[i]);
-        if (!oid || !oid->isValid()) {
+        auto oid = Oid::fromString(args[i]); // strict: nullopt unless X.660-valid
+        if (!oid) {
             std::fprintf(stderr, "qsnmpget: invalid OID '%s'\n", qPrintable(args[i]));
             return 1;
         }
@@ -93,7 +91,7 @@ int main(int argc, char ** argv) {
 
     QSnmpSessionConfig config;
     config.target = {*address, static_cast<quint16>(parser.value("port").toUInt())};
-    config.version = version;
+    config.version = *version;
     config.community = parser.value("community").toUtf8();
     config.retry = {std::chrono::milliseconds(parser.value("timeout").toInt()), parser.value("retries").toInt()};
     QSnmpSession session(config);

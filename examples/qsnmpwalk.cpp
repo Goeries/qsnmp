@@ -72,10 +72,8 @@ int main(int argc, char ** argv) {
     if (args.isEmpty())
         parser.showHelp(1);
 
-    Version version = Version::V2c;
-    if (parser.value("version") == QLatin1String("1"))
-        version = Version::V1;
-    else if (parser.value("version") != QLatin1String("2c")) {
+    const auto version = versionFromString(parser.value("version"));
+    if (!version || *version == Version::V3) { // v3 sessions arrive with task #12
         std::fprintf(stderr, "qsnmpwalk: unsupported version '%s' (use 1 or 2c)\n",
                      qPrintable(parser.value("version")));
         return 1;
@@ -88,18 +86,18 @@ int main(int argc, char ** argv) {
     }
 
     const QString rootArg = args.size() > 1 ? args[1] : QStringLiteral("1.3.6.1.2.1");
-    const auto root = Oid::fromString(rootArg);
     // A walk root is a subtree PREFIX, not an object instance — "1" (walk
-    // everything) is legitimate, so unlike qsnmpget we do not require
-    // isValid() here, only that it parsed non-empty.
-    if (!root || root->isEmpty()) {
+    // everything) is legitimate, which is exactly what Oid::cursor() parses
+    // (Oid::fromString() is strict and would refuse it).
+    const auto root = Oid::cursor(rootArg);
+    if (!root) {
         std::fprintf(stderr, "qsnmpwalk: invalid root OID '%s'\n", qPrintable(rootArg));
         return 1;
     }
 
     QSnmpSessionConfig config;
     config.target = {*address, static_cast<quint16>(parser.value("port").toUInt())};
-    config.version = version;
+    config.version = *version;
     config.community = parser.value("community").toUtf8();
     config.retry = {std::chrono::milliseconds(parser.value("timeout").toInt()), parser.value("retries").toInt()};
     QSnmpSession session(config);

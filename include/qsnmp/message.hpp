@@ -37,7 +37,25 @@ namespace qsnmp {
 enum class Version : qint32 {
     V1 = 0,  // RFC 1157
     V2c = 1, // RFC 1901
+    V3 = 3,  // RFC 3412 (V3Message carries it; community-based Message rejects it)
 };
+
+// CLI-friendly version parsing: "1"→V1, "2c"→V2c, "3"→V3, case-insensitive,
+// optional leading "v" / "snmpv" ("v2c", "SNMPv3"). nullopt for anything else.
+[[nodiscard]] inline std::optional<Version> versionFromString(QStringView s) {
+    QString norm = s.trimmed().toString().toLower();
+    if (norm.startsWith(QStringLiteral("snmp")))
+        norm = norm.mid(4);
+    if (norm.startsWith(u'v'))
+        norm = norm.mid(1);
+    if (norm == QStringLiteral("1"))
+        return Version::V1;
+    if (norm == QStringLiteral("2c"))
+        return Version::V2c;
+    if (norm == QStringLiteral("3"))
+        return Version::V3;
+    return std::nullopt;
+}
 
 // Context tag of the PDU CHOICE alternative.
 enum class PduType : quint8 {
@@ -168,6 +186,10 @@ inline std::optional<Error> validateVarBinds(const QList<VarBind> & varbinds, Ve
         const VarBind & vb = varbinds[i];
         if (!vb.oid.isValid())
             return Error::semantic(QStringLiteral("varbind %1: invalid OID \"%2\"").arg(i).arg(vb.oid.toString()));
+        if (!vb.oid.withinSmiLimits()) // RB-6: RFC 3416 §4.1 ObjectName limits
+            return Error::semantic(QStringLiteral("varbind %1: OID exceeds the SMI limits of 128 sub-identifiers "
+                                                  "of at most 2^32-1 (RFC 3416 §4.1)")
+                                       .arg(i));
         if (version == Version::V1 && vb.value.type() == Value::Type::Counter64)
             return Error::semantic(QStringLiteral("varbind %1: Counter64 is not allowed in SNMPv1").arg(i));
         if (vb.value.isException()) {
@@ -235,45 +257,45 @@ inline std::expected<wire::pdus, Error> pduToWire(const Pdu & p) {
     case PduType::GetBulkRequest:
         break;
     }
-    return std::unexpected(Error::semantic(QStringLiteral("PDU type %1 has no plain-PDU wire form")
-                                               .arg(static_cast<int>(p.type))));
+    return std::unexpected(
+        Error::semantic(QStringLiteral("PDU type %1 has no plain-PDU wire form").arg(static_cast<int>(p.type))));
 }
 
 // wire pdus CHOICE -> Pdu (deep copy). The v1 Trap alternative is rejected;
 // callers that accept it (Message::fromWire) handle [4] before calling this.
 inline std::expected<Pdu, Error> pduFromWire(const wire::pdus & data) {
     using R = std::expected<Pdu, Error>;
-    return std::visit(
-        overloaded{
-            [](const asn1::implicit<4, wire::trap_pdu> &) -> R {
-                return std::unexpected(Error::semantic(QStringLiteral("v1 Trap-PDU has no plain-PDU form")));
-            },
-            [](const asn1::implicit<5, wire::bulk_pdu> & tagged) -> R {
-                auto varbinds = varBindsFromWire(tagged.value.bindings);
-                if (!varbinds)
-                    return std::unexpected(varbinds.error());
-                Pdu p;
-                p.type = PduType::GetBulkRequest;
-                p.requestId = tagged.value.request_id;
-                p.nonRepeaters = tagged.value.non_repeaters;
-                p.maxRepetitions = tagged.value.max_repetitions;
-                p.varbinds = std::move(*varbinds);
-                return p;
-            },
-            []<std::uint32_t N>(const asn1::implicit<N, wire::pdu> & tagged) -> R {
-                auto varbinds = varBindsFromWire(tagged.value.bindings);
-                if (!varbinds)
-                    return std::unexpected(varbinds.error());
-                Pdu p;
-                p.type = static_cast<PduType>(N);
-                p.requestId = tagged.value.request_id;
-                p.errorStatus = static_cast<ErrorStatus>(tagged.value.error_status);
-                p.errorIndex = tagged.value.error_index;
-                p.varbinds = std::move(*varbinds);
-                return p;
-            },
-        },
-        data);
+    return std::visit(overloaded{
+                          [](const asn1::implicit<4, wire::trap_pdu> &) -> R {
+                              return std::unexpected(
+                                  Error::semantic(QStringLiteral("v1 Trap-PDU has no plain-PDU form")));
+                          },
+                          [](const asn1::implicit<5, wire::bulk_pdu> & tagged) -> R {
+                              auto varbinds = varBindsFromWire(tagged.value.bindings);
+                              if (!varbinds)
+                                  return std::unexpected(varbinds.error());
+                              Pdu p;
+                              p.type = PduType::GetBulkRequest;
+                              p.requestId = tagged.value.request_id;
+                              p.nonRepeaters = tagged.value.non_repeaters;
+                              p.maxRepetitions = tagged.value.max_repetitions;
+                              p.varbinds = std::move(*varbinds);
+                              return p;
+                          },
+                          []<std::uint32_t N>(const asn1::implicit<N, wire::pdu> & tagged) -> R {
+                              auto varbinds = varBindsFromWire(tagged.value.bindings);
+                              if (!varbinds)
+                                  return std::unexpected(varbinds.error());
+                              Pdu p;
+                              p.type = static_cast<PduType>(N);
+                              p.requestId = tagged.value.request_id;
+                              p.errorStatus = static_cast<ErrorStatus>(tagged.value.error_status);
+                              p.errorIndex = tagged.value.error_index;
+                              p.varbinds = std::move(*varbinds);
+                              return p;
+                          },
+                      },
+                      data);
 }
 
 } // namespace detail
@@ -376,9 +398,8 @@ inline std::expected<Message, Error> Message::fromWire(const wire::message & wm)
             return std::unexpected(varbinds.error());
         TrapPduV1 t;
         t.enterprise = Oid::fromWire(wt.enterprise);
-        t.agentAddr =
-            QHostAddress((std::to_integer<quint32>(s[0]) << 24) | (std::to_integer<quint32>(s[1]) << 16) |
-                         (std::to_integer<quint32>(s[2]) << 8) | std::to_integer<quint32>(s[3]));
+        t.agentAddr = QHostAddress((std::to_integer<quint32>(s[0]) << 24) | (std::to_integer<quint32>(s[1]) << 16) |
+                                   (std::to_integer<quint32>(s[2]) << 8) | std::to_integer<quint32>(s[3]));
         t.genericTrap = static_cast<GenericTrap>(wt.generic_trap);
         t.specificTrap = wt.specific_trap;
         t.timeStamp = wt.time_stamp.value;
@@ -393,7 +414,41 @@ inline std::expected<Message, Error> Message::fromWire(const wire::message & wm)
     return out;
 }
 
+namespace detail {
+
+// RFC 3417 §8(1): SNMP messages must use definite-length BER throughout —
+// "use of the indefinite form encoding is prohibited", for the message
+// wrapper and everything inside. The generic asn1 BER decoder rightly
+// accepts indefinite lengths (X.690 allows them); this transport-mapping
+// prohibition is SNMP-specific, so it is checked here. Recurses through
+// constructed elements only; primitive contents are opaque at this level
+// (nested BER documents like USM parameters get their own scan).
+inline bool hasIndefiniteLength(asn1::bytes_view data, int depth = 0) noexcept {
+    constexpr int maxDepth = 16;
+    if (depth > maxDepth)
+        return true; // pathological nesting: reject rather than under-scan
+    asn1::reader<asn1::ber> r(data, maxDepth);
+    while (!r.empty()) {
+        auto el = r.next();
+        if (!el)
+            return false; // malformed: let the decoder produce the precise BER error
+        if (el->indefinite)
+            return true;
+        if (el->constructed && hasIndefiniteLength(el->content, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+inline Error indefiniteLengthError() {
+    return Error::semantic(QStringLiteral("indefinite-length BER is prohibited in SNMP messages (RFC 3417 §8)"));
+}
+
+} // namespace detail
+
 inline std::expected<Message, Error> Message::decode(QByteArrayView datagram) {
+    if (detail::hasIndefiniteLength(asn1::buffer_view(datagram)))
+        return std::unexpected(detail::indefiniteLengthError());
     auto wm = wire::decode(asn1::buffer_view(datagram));
     if (!wm)
         return std::unexpected(Error::ber(wm.error()));
@@ -504,6 +559,22 @@ inline std::optional<qint32> peekRequestId(QByteArrayView datagram) noexcept {
         return std::nullopt;
     asn1::reader<asn1::ber> header(globalData->content, maxDepth);
     return detail::peekInt32(header.next()); // msgID INTEGER (0..2147483647)
+}
+
+// Raw version octet of any SNMP message (0=v1, 1=v2c, 3=v3) — the dispatch
+// key for receivers that take all versions on one socket (e.g. a port-162
+// trap sink choosing between Message::decode and V3Message::decode). Same
+// shallow contract as the other peeks: zero alloc, never throws, nullopt for
+// garbage. Returns the raw INTEGER, not qsnmp::Version, because unknown
+// future versions must remain representable to be counted/dropped sanely.
+[[nodiscard]] inline std::optional<qint32> peekVersion(QByteArrayView datagram) noexcept {
+    constexpr std::uint32_t maxDepth = 16;
+    asn1::reader<asn1::ber> outer(asn1::buffer_view(datagram), maxDepth);
+    const auto msg = outer.next(); // Message / SNMPv3Message ::= SEQUENCE
+    if (!msg || msg->tag != asn1::tags::sequence || !msg->constructed)
+        return std::nullopt;
+    asn1::reader<asn1::ber> fields(msg->content, maxDepth);
+    return detail::peekInt32(fields.next());
 }
 
 } // namespace qsnmp

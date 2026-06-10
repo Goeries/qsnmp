@@ -701,6 +701,36 @@ private slots:
         QVERIFY(!ScriptedManager::exchangeRaw(f.agent, spliceVersion(*encoded, '\x00')).has_value());
     }
 
+    void dropsSmiViolatingOids() { // RB-6, task #14: RFC 3416 §4.1 ObjectName limits
+        Fixture f;
+        // our encoder refuses such OIDs (the inverse guard, asserted below),
+        // so build the attack datagrams at the wire layer
+        const auto attack = [&](asn1::oid name) {
+            qsnmp::wire::message wm;
+            wm.version = qsnmp::wire::version_2c;
+            wm.community = asn1::bytes::copy(asn1::buffer_view(std::string_view{"public"}));
+            wm.data =
+                asn1::implicit<0, qsnmp::wire::pdu>{{4242, 0, 0, {qsnmp::wire::var_bind{std::move(name), asn1::null}}}};
+            const auto encoded = qsnmp::wire::encode(wm);
+            QVERIFY2(encoded.has_value(), "wire encode of the attack datagram failed");
+            const auto dropsBefore = f.agent.stats().silentDrops;
+            QVERIFY(!ScriptedManager::exchangeRaw(f.agent, QByteArray(reinterpret_cast<const char *>(encoded->data()),
+                                                                      qsizetype(encoded->size())))
+                         .has_value());
+            QCOMPARE(f.agent.stats().silentDrops, dropsBefore + 1);
+        };
+        std::vector<std::uint64_t> manyArcs{1, 3};
+        manyArcs.resize(200, 6);                           // 200 sub-identifiers (max 128)
+        attack(asn1::oid(std::move(manyArcs)));            // mirrors corpus rb6_oid_200_subids
+        attack(asn1::oid({1, 3, std::uint64_t(1) << 33})); // sub-identifier 2^33
+
+        // inverse guard: qsnmp never ENCODES an SMI-violating OID
+        std::vector<quint64> arcs{1, 3};
+        arcs.resize(200, 6);
+        auto request = makeRequest(PduType::GetRequest, Version::V2c, {VarBind{Oid(std::move(arcs)), Value::null()}});
+        QVERIFY(!request.encode().has_value());
+    }
+
     void dropsNonRequestPdus() {
         Fixture f;
         const auto dropsBefore = f.agent.stats().silentDrops;

@@ -168,6 +168,31 @@ private slots:
         QVERIFY(!bad.encode().has_value());
     }
 
+    void rejectsIndefiniteLengthV3() {
+        // RFC 3417 §8(1) applies to the v3 wrapper and to the nested USM
+        // BER document alike.
+        const auto definite = discoveryProbe().encode().value();
+
+        // Outer SEQUENCE in indefinite form.
+        QByteArray outerIndef = QByteArray::fromHex("3080") + definite.mid(2) + QByteArray::fromHex("0000");
+        auto r1 = V3Message::decode(outerIndef);
+        QVERIFY(!r1.has_value());
+        QVERIFY(r1.error().text().contains(QStringLiteral("3417")));
+        QCOMPARE(peekMsgId(outerIndef).value(), qint32(0x210d4b7a)); // peek still correlates
+
+        // UsmSecurityParameters SEQUENCE in indefinite form, hidden inside
+        // the primitive msgSecurityParameters OCTET STRING.
+        const auto usmIndef = QByteArray::fromHex("3040020103"
+                                                  "30110204210d4b7a020300ffe3040104020103"
+                                                  "041230800400020100020100040004000400 0000"
+                                                  "301404000400a00e02040a0b0c0d0201000201003000");
+        auto r2 = V3Message::decode(usmIndef);
+        QVERIFY(!r2.has_value());
+        QVERIFY(r2.error().text().contains(QStringLiteral("3417")));
+
+        QVERIFY(V3Message::decode(definite).has_value()); // control
+    }
+
     // ---- authentication --------------------------------------------------------- //
 
     void signAndVerifyAllProtocols_data() {
@@ -237,7 +262,9 @@ private slots:
         const ScopedPdu original = *msg.scopedPdu();
         msg.securityLevel = SecurityLevel::AuthPriv;
 
-        auto enc = usm::encryptInMessage(msg, privKey, usm::PrivProtocol::Aes128, 0x1122334455667788ULL);
+        quint64 saltCounter = 0x1122334455667788ULL;
+        auto enc = usm::encryptInMessage(msg, privKey, usm::PrivProtocol::Aes128, saltCounter);
+        QCOMPARE(saltCounter, 0x1122334455667789ULL); // consumed + incremented
         QVERIFY2(enc.has_value(), qPrintable(enc ? QString() : enc.error().text()));
         QVERIFY(msg.isEncrypted());
         QCOMPARE(msg.usm.privParams.size(), 8);
@@ -274,7 +301,9 @@ private slots:
         msg.securityLevel = SecurityLevel::AuthPriv;
         const ScopedPdu original = *msg.scopedPdu();
 
-        auto enc = usm::encryptInMessage(msg, key, usm::PrivProtocol::Des, 42);
+        quint64 saltCounter = 42;
+        auto enc = usm::encryptInMessage(msg, key, usm::PrivProtocol::Des, saltCounter);
+        QCOMPARE(saltCounter, quint64{43}); // consumed + incremented
         QVERIFY2(enc.has_value(), qPrintable(enc ? QString() : enc.error().text()));
         QCOMPARE(std::get<QByteArray>(msg.scopedPduData).size() % 8, 0); // padded to block size
 

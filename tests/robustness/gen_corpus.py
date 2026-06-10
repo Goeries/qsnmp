@@ -154,10 +154,22 @@ for _ in range(2000):
     deep = tlv(0x30, deep)
 add("rb5_nesting_wellformed", "RB-5",
     "2000-deep well-formed nested SEQUENCEs as message data", deep)
+# Team ruling (team-lead, 2026-06-10): RFC 3417 §8's definite-length rule
+# constrains ENCODERS; receivers may be liberal. asn1 decodes indefinite
+# safely (depth-limited), so answering is CORRECT — expect a normal answer.
 add("rb5_indefinite_length", "RB-5",
-    "indefinite-length (0x80) top-level SEQUENCE — BER allows, SNMP "
-    "serialization uses definite length; reject or bound it",
-    b"\x30\x80" + GOOD[2:] + b"\x00\x00")
+    "indefinite-length (0x80) top-level SEQUENCE — encoder-side prohibition "
+    "only (RFC 3417 §8); liberal receive ruled correct",
+    b"\x30\x80" + GOOD[2:] + b"\x00\x00", expect="answer-allowed")
+# DoS guard probe (design-agent.md: GetBulk production is size-capped, not
+# repetition-driven): max-repetitions = 2^31-1 must yield one bounded,
+# datagram-sized response — never OOM, never hang.
+add("rb5_bulk_maxrep_2_31", "RB-5",
+    "GetBulk with max-repetitions 2147483647 — bounded response required",
+    message(1, b"public",
+            tlv(0xA5, ber_int(0x77) + ber_int(0) + ber_int(2**31 - 1) +
+                tlv(0x30, varbind(SYSDESCR, NULL)))),
+    expect="answer-allowed")
 
 # RB-6: oversized components -------------------------------------------------
 add("rb6_oid_200_subids", "RB-6", "OID with 200 sub-identifiers (max 128)",
@@ -204,14 +216,23 @@ add("rb9_unsolicited_response", "RB-9",
             pdu(0xA2, 0x7654, varbind(SYSDESCR, tlv(0x04, b"spoof")))))
 
 # RB-12: malformed responses (manager-side decode) ----------------------------
-# Agent ruling (proposed RAT-4): the value field of get-class requests is
-# ignored per RFC 3416 §4.2, and the exception marker is valid ASN.1 within
-# the VarBind CHOICE, so an agent MAY answer normally. Manager-side decode
-# of exception markers outside Response-PDUs remains strict.
+# Team ruling (team-lead, 2026-06-10): Get-class value fields are IGNORED
+# per RFC 3416 §4.2.1, so answering is correct. Set-class is different —
+# the value matters there, and an exception marker can never be a valid
+# assignment type: expect a wrongType(7) error RESPONSE, not a drop.
 add("rb12_exception_in_request", "RB-12",
     "noSuchObject exception marker inside a GetRequest",
     message(1, b"public", pdu(0xA0, 1, varbind(SYSDESCR, b"\x80\x00"))),
     expect="answer-allowed")
+# Targets the canonical writable string instance (1.3.6.1.4.1.99999.1.3.0,
+# registered writable by the robustness runner) so RFC 3416 §4.2.5 reaches
+# step (3) wrongType instead of failing earlier at (2) notWritable.
+add("rb12_exception_in_set", "RB-12",
+    "noSuchObject exception marker as a SetRequest value on a writable object",
+    message(1, b"public",
+            pdu(0xA3, 1, varbind(ber_oid([1, 3, 6, 1, 4, 1, 99999, 1, 3, 0]),
+                                 b"\x80\x00"))),
+    expect="error-response")
 add("rb12_error_index_negative", "RB-12", "Response with error-index -1",
     message(1, b"public",
             pdu(0xA2, 1, varbind(SYSDESCR, NULL), error_status=5,

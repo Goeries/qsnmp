@@ -530,6 +530,18 @@ private:
             }
         }
 
+        // RB-6 (task #14): names violating the SMI ObjectName limits (more
+        // than 128 sub-identifiers, or one above 2^32-1, RFC 3416 §4.1) make
+        // the message invalid SNMP — silently drop, parse-error path. This
+        // also lives in Message::validate() for the encode side; once codec
+        // settles #6 the decode-side placement can migrate there too.
+        for (const VarBind & vb : req->varbinds) {
+            if (!vb.oid.withinSmiLimits()) {
+                ++m_stats.silentDrops;
+                co_return;
+            }
+        }
+
         const bool canWrite = m_config.writeCommunities.contains(msg.community);
         const bool canRead = canWrite || m_config.readCommunities.contains(msg.community);
         if (!canRead) {

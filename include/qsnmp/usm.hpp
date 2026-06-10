@@ -335,13 +335,15 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
 
 } // namespace detail
 
-// Encrypt an encoded ScopedPDU (RFC 3414 §8 / RFC 3826 §3). `salt` is a
-// monotonically increasing counter owned by the flow layer — never reuse a
-// value under the same key. IV construction happens in here.
-[[nodiscard]] inline std::expected<EncryptedScopedPdu, Error> encryptScopedPdu(QByteArrayView scopedPduBer,
-                                                                               QByteArrayView localizedPrivKey,
-                                                                               qint32 engineBoots, qint32 engineTime,
-                                                                               quint64 salt, PrivProtocol proto) {
+// Encrypt an encoded ScopedPDU (RFC 3414 §8 / RFC 3826 §3). The salt counter
+// is OWNED by the flow layer's UsmContext (it persists across messages and
+// must never repeat under one key); this function CONSUMES the current value
+// and increments it on success — pass the live counter, not a copy. IV
+// construction happens in here.
+[[nodiscard]] inline std::expected<EncryptedScopedPdu, Error>
+encryptScopedPdu(QByteArrayView scopedPduBer, QByteArrayView localizedPrivKey, qint32 engineBoots, qint32 engineTime,
+                 quint64 & saltCounter, PrivProtocol proto) {
+    const quint64 salt = saltCounter;
     if (proto == PrivProtocol::None)
         return std::unexpected(Error::semantic(QStringLiteral("encrypt requires a privacy protocol")));
     if (localizedPrivKey.size() < 16)
@@ -375,6 +377,7 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
     if (!ciphertext)
         return std::unexpected(ciphertext.error());
     out.ciphertext = std::move(*ciphertext);
+    ++saltCounter; // consumed exactly once per successful encryption
     return out;
 }
 
@@ -411,7 +414,7 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
 #else // !QSNMP_HAS_PRIVACY
 
 [[nodiscard]] inline std::expected<EncryptedScopedPdu, Error> encryptScopedPdu(QByteArrayView, QByteArrayView, qint32,
-                                                                               qint32, quint64, PrivProtocol) {
+                                                                               qint32, quint64 &, PrivProtocol) {
     return std::unexpected(Error::semantic(QStringLiteral(
         "qsnmp was built without SNMPv3 privacy support (QSNMP_WITH_PRIVACY) — authPriv is unavailable")));
 }
@@ -428,9 +431,10 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
 
 // Encrypts msg's plaintext ScopedPdu: fills usm.privParams and replaces the
 // variant with the encryptedPDU bytes. Uses msg.usm.engineBoots/engineTime
-// for the IV; `salt` comes from the flow layer's counter.
+// for the IV. `saltCounter` is the flow layer's live counter — consumed and
+// incremented on success (see encryptScopedPdu).
 [[nodiscard]] inline std::expected<void, Error> encryptInMessage(V3Message & msg, QByteArrayView localizedPrivKey,
-                                                                 PrivProtocol proto, quint64 salt) {
+                                                                 PrivProtocol proto, quint64 & saltCounter) {
     const auto * sp = msg.scopedPdu();
     if (sp == nullptr)
         return std::unexpected(Error::semantic(QStringLiteral("ScopedPduData is already encrypted")));
@@ -445,7 +449,7 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
         return std::unexpected(Error::ber(ber.error()));
     auto enc = encryptScopedPdu(
         QByteArrayView(reinterpret_cast<const char *>(ber->data()), static_cast<qsizetype>(ber->size())),
-        localizedPrivKey, msg.usm.engineBoots, msg.usm.engineTime, salt, proto);
+        localizedPrivKey, msg.usm.engineBoots, msg.usm.engineTime, saltCounter, proto);
     if (!enc)
         return std::unexpected(enc.error());
     msg.usm.privParams = std::move(enc->privParams);
@@ -465,6 +469,9 @@ inline std::expected<QByteArray, Error> runCipher(const CipherOp & op, QByteArra
                                   msg.usm.privParams, proto);
     if (!plain)
         return std::unexpected(plain.error());
+    // RFC 3417 §8(1) covers the (transmitted, then decrypted) ScopedPDU too.
+    if (qsnmp::detail::hasIndefiniteLength(asn1::buffer_view(*plain)))
+        return std::unexpected(qsnmp::detail::indefiniteLengthError());
     auto partial = asn1::ber_codec::decode_partial<wire::scoped_pdu>(asn1::buffer_view(*plain));
     if (!partial)
         return std::unexpected(Error::ber(partial.error()));
