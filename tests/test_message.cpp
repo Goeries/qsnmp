@@ -429,7 +429,7 @@ private slots:
             QCOMPARE(peekRequestId(valid.left(len)), std::nullopt);
 
         QCOMPARE(peekRequestId(QByteArray()), std::nullopt);
-        QCOMPARE(peekRequestId(hexToBytes("0500")), std::nullopt);            // not a SEQUENCE
+        QCOMPARE(peekRequestId(hexToBytes("0500")), std::nullopt);           // not a SEQUENCE
         QCOMPARE(peekRequestId(hexToBytes("30050201010401")), std::nullopt); // truncated community
         // SNMPv3 framing: msgGlobalData SEQUENCE where v1/v2c put the community.
         QCOMPARE(peekRequestId(hexToBytes("300e0201033009020100020100020103")), std::nullopt);

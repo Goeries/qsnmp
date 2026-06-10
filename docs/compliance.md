@@ -69,18 +69,18 @@ them.
 |----|-------------|------|--------|-------|
 | TM-1 | Each message serialized with BER onto a single UDP datagram (serialization algorithm of RFC 3417 §8); one message per datagram, no spanning | 3417 §3.1; 3416 §2.4 | ☐ | |
 | TM-2 | Command responder (Agent) listens on UDP 161 by default; notification receiver listens on UDP 162 by default — both configurable | 3417 §3.2; 1157 §4 | ☐ | tests use ephemeral ports |
-| TM-3 | Must accept messages up to and including 484 octets; SHOULD accept ≥ 1472; larger encouraged | 3417 §3.2 | ☐ | receive buffer must be ≥ max datagram, no truncated reads |
+| TM-3 | Must accept messages up to and including 484 octets; SHOULD accept ≥ 1472; larger encouraged | 3417 §3.2 | ☐ | `maxDatagramSize=65507` / `minimumMessageSize=484` exported with RFC cite (transport.hpp); receive-side large-datagram assertion lands with corpus case rb13_64k |
 | TM-4 | Never generate a message exceeding the receiver's stated/assumed max message size | 3416 §2.3 | ☐ | |
 | TM-5 | GetBulk callers should bound max-repetitions to limit fragmentation risk | 3416 §2.3 | ☐ | Manager API guidance, not hard fail |
-| TM-6 | Response message MUST be sent from the same transport address (IP+port) the request was sent to | 1157 §4.1 step 4 | ☐ | matters on multi-homed hosts; bind reply socket accordingly |
+| TM-6 | Response message MUST be sent from the same transport address (IP+port) the request was sent to | 1157 §4.1 step 4 | ☐ | transport primitive ✔ (`listenerSendsFromBoundPort`, test_transport); agent-side usage verified with task #8 |
 
 ## 3. Common protocol constructs — RFC 3416 §4.1, RFC 1157 §4.1.1
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
 | CC-1 | Response request-id echoes the request's request-id exactly | 3416 §4.1 | ☐ | byte-exact check in interop suite |
-| CC-2 | Manager correlates responses to outstanding requests by request-id (multiple in flight) | 3416 §4.1 | ☐ | task #3 correlation layer |
-| CC-3 | Retransmission MAY reuse request-id; RECOMMENDED to use a fresh request-id per retransmission (RTT measurement) | 3416 §4.1 | ☐ | document Manager's choice |
+| CC-2 | Manager correlates responses to outstanding requests by request-id (multiple in flight) | 3416 §4.1 | ✔ | test_transport correlation tests incl. concurrent out-of-order responses; suite verified green by qa 2026-06-10 |
+| CC-3 | Retransmission MAY reuse request-id; RECOMMENDED to use a fresh request-id per retransmission (RTT measurement) | 3416 §4.1 | ✔ | documented choice: qsnmp REUSES the id (sendRequest doc comment + docs/design-transport.md) — compliant per §4.1, trades per-attempt RTT for late-response tolerance |
 | CC-4 | error-index identifies the failing var-bind, 1-based; 0 when error-status is 0 or tooBig | 3416 §4.1, §4.2.x | ☐ | |
 | CC-5 | Support as many var-binds as fit the max message size, capped at max-bindings (2147483647) | 3416 §4.2 | ☐ | |
 | CC-6 | Manager must accept and surface noSuchName/badValue/readOnly error-status (v1 legacy codes) even on v2c sessions (proxy compatibility) | 3416 §4.2.4 | ☐ | |
@@ -202,9 +202,9 @@ allocate unboundedly, or send a response to an undecodable message.**
 | RB-6 | Oversized OIDs (>128 subids, subid > 2^32−1), oversized OCTET STRING (>65535 in ObjectSyntax) → parse error path, no crash | 3416 §3, §4.1 | ☐ | |
 | RB-7 | v1 message containing Counter64 anywhere → discard, no response | 3584 §4.2.2.1 | ☐ | duplicate of CX-5, listed here for the corpus |
 | RB-8 | PDU type invalid for message version (GetBulk/Inform/v2-Trap/Report in v1 message; v1 Trap [4] in v2c message) → discard or report per processing model; never process as valid | 3584 §4.1, §5.2.1 | ☐ | |
-| RB-9 | Manager: Response with unknown request-id → discard silently, no callback fired | 3416 §4.1 | ☐ | corpus: reply spoofing with wrong id |
-| RB-10 | Manager: Response from unexpected source address/port → discard (anti-spoofing; correlate on (request-id, peer)) | 1157 §4.1 step 4 | ☐ | document policy |
-| RB-11 | Manager: duplicate Response to one request → second copy ignored | 3416 §4.1 | ☐ | |
+| RB-9 | Manager: Response with unknown request-id → discard silently, no callback fired | 3416 §4.1 | ✔ | transport layer: `stats().droppedUnmatched` asserted in test_transport (qa-verified); corpus rb9_unsolicited_response re-checks end-to-end |
+| RB-10 | Manager: Response from unexpected source address/port → discard (anti-spoofing; correlate on (request-id, peer)) | 1157 §4.1 step 4 | ✔ | `stats().droppedWrongSource` asserted in test_transport (reply from different socket discarded); qa-verified |
+| RB-11 | Manager: duplicate Response to one request → second copy ignored | 3416 §4.1 | ✔ | late/duplicate counted as droppedUnmatched, asserted in test_transport; qa-verified |
 | RB-12 | Manager: malformed Response (bad types in var-binds, exception markers in requests, error-index out of range) surfaces as decode error, not UB | 3416 §4.2 | ☐ | |
 | RB-13 | Empty datagram, 1-byte datagram, datagram larger than 64 KiB reassembled UDP max → graceful rejection | 3417 §3.2 | ☐ | |
 | RB-14 | Trailing garbage after a well-formed Message in the same datagram → policy: reject (strict) — one message per datagram | 3417 §3.1 | ☐ | decide + document; net-snmp ignores trailing bytes, pysnmp rejects |
@@ -215,8 +215,15 @@ Not hard requirements for a library, but the discard paths above
 reference them; qsnmp should expose hooks or counters so applications can
 implement SNMP-GROUP conformance later: snmpInASNParseErrs,
 snmpInBadVersions, snmpInBadCommunityNames, snmpInBadCommunityUses,
-snmpSilentDrops, snmpInTooBig, snmpProxyDrops. Status: ☐ design decision
-pending (team-lead).
+snmpSilentDrops, snmpInTooBig, snmpProxyDrops.
+
+Transport layer already provides (qa-verified in test_transport):
+`QSnmpTransport::stats()` {sent, retransmissions, sendFailures, matched,
+droppedUnmatched, droppedWrongSource}, `pendingCount()`, and listener
+`setBufferLimit()`/`droppedDatagrams()` (drop-oldest — the
+snmpSilentDrops analogue). Remaining: message-layer counters
+(snmpInASNParseErrs, snmpInBadVersions, snmpInBadCommunityNames) — design
+decision pending (team-lead).
 
 ---
 

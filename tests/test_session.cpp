@@ -1,0 +1,549 @@
+// Manager session tests against a scripted loopback fake agent:
+// verbs (get/getNext/getBulk/set), typed error mapping, per-varbind v2c
+// exceptions, walk (v1 + v2c, termination and loop guard), inform sender,
+// trap listener (v1 trap, v2c trap, inform acknowledgment), and the
+// shallow peekRequestId used for transport correlation.
+#include <QtTest/QtTest>
+
+#include <QNetworkDatagram>
+#include <QUdpSocket>
+
+#include <QtCoroutine/qtask.hpp>
+#include <QtCoroutine/qtcoroutine.hpp>
+#include <qsnmp/session.hpp>
+
+using namespace std::chrono_literals;
+using namespace qsnmp;
+using QtCoroutine::waitFor;
+
+namespace {
+
+Oid oid(std::string_view dotted) {
+    auto parsed = Oid::fromString(dotted);
+    Q_ASSERT(parsed);
+    return *parsed;
+}
+
+// A scripted fake agent: decodes every incoming message, passes it to the
+// script, and sends back whatever message the script returns.
+class FakeAgent {
+public:
+    using Script = std::function<std::optional<Message>(const Message &)>;
+
+    explicit FakeAgent(Script script)
+        : m_script(std::move(script)) {
+        const auto bound = m_listener.bind(QHostAddress::LocalHost);
+        Q_ASSERT(bound.has_value());
+        m_listener.setDatagramHandler([this](const QNetworkDatagram & d) {
+            ++m_received;
+            auto decoded = Message::decode(d.data());
+            if (!decoded) {
+                ++m_undecodable;
+                return;
+            }
+            if (auto reply = m_script(*decoded)) {
+                const auto encoded = reply->encode();
+                Q_ASSERT(encoded.has_value());
+                m_listener.send(*encoded, {d.senderAddress(), static_cast<quint16>(d.senderPort())});
+            }
+        });
+    }
+
+    Endpoint endpoint() const {
+        return {QHostAddress(QHostAddress::LocalHost), m_listener.localPort()};
+    }
+
+    int received() const {
+        return m_received;
+    }
+
+    int undecodable() const {
+        return m_undecodable;
+    }
+
+private:
+    QSnmpDatagramListener m_listener;
+    Script m_script;
+    int m_received = 0;
+    int m_undecodable = 0;
+};
+
+// Response echoing the request envelope, with the given varbinds.
+Message respond(const Message & request, QList<VarBind> varbinds, ErrorStatus status = ErrorStatus::NoError,
+                qint32 errorIndex = 0) {
+    const Pdu & req = std::get<Pdu>(request.pdu);
+    Pdu pdu;
+    pdu.type = PduType::Response;
+    pdu.requestId = req.requestId;
+    pdu.errorStatus = status;
+    pdu.errorIndex = errorIndex;
+    pdu.varbinds = std::move(varbinds);
+    return Message{request.version, request.community, std::move(pdu)};
+}
+
+QSnmpSessionConfig configFor(const FakeAgent & agent, Version version = Version::V2c) {
+    QSnmpSessionConfig cfg;
+    cfg.target = agent.endpoint();
+    cfg.version = version;
+    cfg.bindAddress = QHostAddress::LocalHost;
+    cfg.retry = {100ms, 1};
+    return cfg;
+}
+
+const Oid sysDescr0 = oid("1.3.6.1.2.1.1.1.0");
+const Oid sysUpTime0 = oid("1.3.6.1.2.1.1.3.0");
+
+} // namespace
+
+class TestSession : public QObject {
+    Q_OBJECT
+
+private slots:
+    // ---- peekRequestId ---------------------------------------------
+
+    void peekMatchesEncodedMessages() {
+        Pdu pdu;
+        pdu.type = PduType::GetRequest;
+        pdu.requestId = 0x1234567;
+        pdu.varbinds = {VarBind{sysDescr0, Value::null()}};
+        const Message msg{Version::V2c, "public", pdu};
+        const auto encoded = msg.encode();
+        QVERIFY(encoded.has_value());
+        QCOMPARE(peekRequestId(*encoded), std::optional<qint32>(0x1234567));
+    }
+
+    void peekHandlesNegativeAndSmallIds() {
+        for (const qint32 id : {qint32(1), qint32(127), qint32(128), qint32(-1), qint32(0x7fffffff)}) {
+            Pdu pdu;
+            pdu.type = PduType::Response;
+            pdu.requestId = id;
+            const Message msg{Version::V2c, "c", pdu};
+            const auto encoded = msg.encode();
+            QVERIFY(encoded.has_value());
+            QCOMPARE(peekRequestId(*encoded), std::optional<qint32>(id));
+        }
+    }
+
+    void peekRejectsV1TrapAndGarbage() {
+        TrapPduV1 trap;
+        trap.enterprise = oid("1.3.6.1.4.1.42");
+        trap.agentAddr = QHostAddress("192.0.2.1");
+        const Message msg{Version::V1, "public", trap};
+        const auto encoded = msg.encode();
+        QVERIFY(encoded.has_value());
+        QCOMPARE(peekRequestId(*encoded), std::nullopt);
+
+        QCOMPARE(peekRequestId(QByteArray()), std::nullopt);
+        QCOMPARE(peekRequestId(QByteArrayLiteral("notsnmp")), std::nullopt);
+        QCOMPARE(peekRequestId(QByteArray(3, '\x30')), std::nullopt);
+        // Truncations of a valid message must never crash or misparse.
+        for (qsizetype len = 0; len < encoded->size(); ++len)
+            static_cast<void>(peekRequestId(QByteArrayView(encoded->constData(), len)));
+    }
+
+    // ---- verbs ------------------------------------------------------
+
+    void getReturnsValues() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.type != PduType::GetRequest || req.varbinds.size() != 1)
+                return std::nullopt;
+            return respond(m, {VarBind{req.varbinds[0].oid, Value::octetString(u"qsnmp test agent")}});
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 1);
+        QCOMPARE(r->first().oid, sysDescr0);
+        QCOMPARE(r->first().value.octetString(), std::optional<QByteArray>("qsnmp test agent"));
+    }
+
+    void getWorksOnV1() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            if (m.version != Version::V1)
+                return std::nullopt; // wrong version: stay silent, test times out
+            return respond(m, {VarBind{sysDescr0, Value::integer(7)}});
+        });
+        QSnmpSession session(configFor(agent, Version::V1));
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(r.has_value());
+        QCOMPARE(r->first().value.integer(), std::optional<qint32>(7));
+    }
+
+    void getBulkEncodesBulkFields() {
+        std::optional<Pdu> seen;
+        FakeAgent agent([&seen](const Message & m) -> std::optional<Message> {
+            seen = std::get<Pdu>(m.pdu);
+            return respond(m, {VarBind{sysUpTime0, Value::timeTicks(42)}});
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.getBulk({sysDescr0}, 1, 25));
+        QVERIFY(r.has_value());
+        QVERIFY(seen.has_value());
+        QCOMPARE(seen->type, PduType::GetBulkRequest);
+        QCOMPARE(seen->nonRepeaters, 1);
+        QCOMPARE(seen->maxRepetitions, 25);
+    }
+
+    void setEchoesVarbinds() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.type != PduType::SetRequest)
+                return std::nullopt;
+            return respond(m, req.varbinds);
+        });
+        QSnmpSession session(configFor(agent));
+
+        const QList<VarBind> binds{VarBind{sysDescr0, Value::octetString(u"new name")}};
+        const auto r = waitFor(session.set(binds));
+        QVERIFY(r.has_value());
+        QCOMPARE(*r, binds);
+    }
+
+    // ---- error mapping ----------------------------------------------
+
+    void agentErrorMapsToTypedError() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            return respond(m, req.varbinds, ErrorStatus::NoSuchName, 2);
+        });
+        QSnmpSession session(configFor(agent));
+
+        const Oid second = oid("1.3.6.1.2.1.1.5.0");
+        const auto r = waitFor(session.get({sysDescr0, second}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::AgentError);
+        QCOMPARE(r.error().errorStatus(), ErrorStatus::NoSuchName);
+        QCOMPARE(r.error().errorIndex(), 2);
+        QCOMPARE(r.error().errorOid(), std::optional<Oid>(second)); // 1-based resolution
+    }
+
+    void v2cExceptionsAreValuesNotErrors() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            return respond(m, {VarBind{req.varbinds[0].oid, Value::noSuchObject()},
+                               VarBind{req.varbinds[1].oid, Value::integer(1)}});
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.get({sysDescr0, sysUpTime0}));
+        QVERIFY(r.has_value()); // exceptions must NOT fail the request
+        QCOMPARE(r->size(), 2);
+        QVERIFY(r->at(0).value.isException());
+        QCOMPARE(r->at(0).value.type(), Value::Type::NoSuchObject);
+        QVERIFY(!r->at(1).value.isException());
+    }
+
+    void timeoutSurfacesAsTransportError() {
+        FakeAgent agent([](const Message &) { return std::nullopt; }); // silent
+        auto cfg = configFor(agent);
+        cfg.retry = {40ms, 1};
+        QSnmpSession session(cfg);
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Transport);
+        QVERIFY(r.error().isTimeout());
+        QCOMPARE(agent.received(), 2); // initial + 1 retransmission
+    }
+
+    void communityMismatchIsMismatch() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            Message reply = respond(m, std::get<Pdu>(m.pdu).varbinds);
+            reply.community = "other";
+            return reply;
+        });
+        QSnmpSession session(configFor(agent));
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+    }
+
+    void nonResponsePduIsMismatch() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            Message reply = respond(m, {});
+            std::get<Pdu>(reply.pdu).type = PduType::Report; // wrong PDU type
+            return reply;
+        });
+        QSnmpSession session(configFor(agent));
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+    }
+
+    // ---- walk -------------------------------------------------------
+
+    void walkV2cCollectsSubtree() {
+        // Subtree 1.3.6.1.2.1.2: five leaves; lexicographic successor table.
+        const QList<VarBind> table{
+            {oid("1.3.6.1.2.1.2.1.0"), Value::integer(1)},     {oid("1.3.6.1.2.1.2.2.1.1.1"), Value::integer(2)},
+            {oid("1.3.6.1.2.1.2.2.1.1.2"), Value::integer(3)}, {oid("1.3.6.1.2.1.2.2.1.10.1"), Value::counter32(99)},
+            {oid("1.3.6.1.2.1.2.3.0"), Value::integer(5)},     {oid("1.3.6.1.2.1.3.1.0"), Value::integer(6)}, // outside
+        };
+        int bulkCalls = 0;
+        FakeAgent agent([&](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.type != PduType::GetBulkRequest)
+                return std::nullopt;
+            ++bulkCalls;
+            QList<VarBind> out;
+            qsizetype i = 0;
+            while (i < table.size() && !(req.varbinds[0].oid < table[i].oid))
+                ++i;
+            for (qsizetype k = 0; k < 2 && i + k < table.size(); ++k) // 2 per batch -> several iterations
+                out.append(table[i + k]);
+            if (out.isEmpty())
+                out.append(VarBind{table.last().oid, Value::endOfMibView()});
+            return respond(m, std::move(out));
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.walk(oid("1.3.6.1.2.1.2"), {.maxRepetitions = 2}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 5); // the five in-subtree leaves, not the sixth
+        QCOMPARE(r->first().oid, table[0].oid);
+        QCOMPARE(r->last().oid, table[4].oid);
+        QVERIFY(bulkCalls >= 3);
+    }
+
+    void walkV1UsesGetNextAndStopsAtNoSuchName() {
+        const QList<VarBind> table{
+            {oid("1.3.6.1.2.1.1.1.0"), Value::octetString(u"a")},
+            {oid("1.3.6.1.2.1.1.3.0"), Value::timeTicks(1)},
+        };
+        FakeAgent agent([&](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.type != PduType::GetNextRequest)
+                return std::nullopt;
+            for (const VarBind & vb : table)
+                if (req.varbinds[0].oid < vb.oid)
+                    return respond(m, {vb});
+            // v1 end of MIB: noSuchName, index 1 (RFC 1157 §4.1.3)
+            return respond(m, req.varbinds, ErrorStatus::NoSuchName, 1);
+        });
+        QSnmpSession session(configFor(agent, Version::V1));
+
+        const auto r = waitFor(session.walk(oid("1.3.6.1.2.1.1")));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 2);
+    }
+
+    void walkDetectsNonIncreasingOid() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            // Always returns the same OID: a looping agent.
+            return respond(m, {VarBind{oid("1.3.6.1.2.1.2.1.0"), Value::integer(1)}});
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.walk(oid("1.3.6.1.2.1.2")));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+        QVERIFY(r.error().text().contains(QStringLiteral("non-increasing")));
+    }
+
+    void walkRespectsMaxResults() {
+        FakeAgent agent([n = quint64(0)](const Message & m) mutable -> std::optional<Message> {
+            ++n; // endless increasing subtree
+            return respond(m, {VarBind{Oid{1, 3, 6, 1, 9, n}, Value::counter64(n)}});
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.walk(Oid{1, 3, 6, 1, 9}, {.maxRepetitions = 1, .maxResults = 4}));
+        QVERIFY(r.has_value());
+        QCOMPARE(r->size(), 4);
+    }
+
+    // ---- inform sender ----------------------------------------------
+
+    void informSenderPrependsStandardVarbindsAndAwaitsAck() {
+        std::optional<Pdu> seen;
+        FakeAgent receiver([&seen](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.type != PduType::InformRequest)
+                return std::nullopt;
+            seen = req;
+            return respond(m, req.varbinds); // RFC 3416 §4.2.7 ack
+        });
+        QSnmpSession session(configFor(receiver));
+
+        const Oid linkDown = oid("1.3.6.1.6.3.1.1.5.3");
+        const auto r = waitFor(session.sendInform(linkDown, {VarBind{sysDescr0, Value::integer(2)}}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QVERIFY(seen.has_value());
+        QCOMPARE(seen->varbinds.size(), 3);
+        QCOMPARE(seen->varbinds[0].oid, QSnmpSession::sysUpTimeInstance());
+        QVERIFY(seen->varbinds[0].value.timeTicks().has_value());
+        QCOMPARE(seen->varbinds[1].oid, QSnmpSession::snmpTrapOidInstance());
+        QCOMPARE(seen->varbinds[1].value.oid(), std::optional<Oid>(linkDown));
+        QCOMPARE(seen->varbinds[2].oid, sysDescr0);
+    }
+
+    void informSenderRetransmitsUntilTimeout() {
+        FakeAgent receiver([](const Message &) { return std::nullopt; }); // never acks
+        auto cfg = configFor(receiver);
+        cfg.retry = {40ms, 2};
+        QSnmpSession session(cfg);
+
+        const auto r = waitFor(session.sendInform(oid("1.3.6.1.6.3.1.1.5.1"), {}));
+        QVERIFY(!r.has_value());
+        QVERIFY(r.error().isTimeout());
+        QCOMPARE(receiver.received(), 3); // initial + 2 retransmissions
+        QCOMPARE(session.transport().stats().retransmissions, quint64(2));
+    }
+
+    void informRejectedOnV1Session() {
+        FakeAgent receiver([](const Message &) { return std::nullopt; });
+        QSnmpSession session(configFor(receiver, Version::V1));
+        const auto r = waitFor(session.sendInform(oid("1.3.6.1.6.3.1.1.5.1"), {}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+        QCOMPARE(receiver.received(), 0); // rejected before any send
+    }
+
+    // ---- trap listener ----------------------------------------------
+
+    void trapListenerReceivesV2cTrap() {
+        QSnmpTrapListener traps;
+        QVERIFY(traps.start(QHostAddress::LocalHost, 0).has_value());
+
+        const Oid coldStart = oid("1.3.6.1.6.3.1.1.5.1");
+        Pdu pdu;
+        pdu.type = PduType::TrapV2;
+        pdu.requestId = 99;
+        pdu.varbinds = {VarBind{QSnmpSession::sysUpTimeInstance(), Value::timeTicks(1234)},
+                        VarBind{QSnmpSession::snmpTrapOidInstance(), Value::oid(coldStart)},
+                        VarBind{sysDescr0, Value::octetString(u"booted")}};
+        const Message msg{Version::V2c, "public", pdu};
+        const auto encoded = msg.encode();
+        QVERIFY(encoded.has_value());
+
+        QUdpSocket sender;
+        sender.writeDatagram(*encoded, QHostAddress::LocalHost, traps.localPort());
+
+        const auto n = waitFor(traps.next());
+        QVERIFY(n.has_value());
+        QVERIFY(!n->isInform);
+        QCOMPARE(n->version, Version::V2c);
+        QCOMPARE(n->community, QByteArray("public"));
+        QCOMPARE(n->trapOid, coldStart);
+        QCOMPARE(n->sysUpTime, quint32(1234));
+        QCOMPARE(n->varbinds.size(), 3);
+    }
+
+    void trapListenerReceivesV1Trap() {
+        QSnmpTrapListener traps;
+        QVERIFY(traps.start(QHostAddress::LocalHost, 0).has_value());
+
+        TrapPduV1 trap;
+        trap.enterprise = oid("1.3.6.1.4.1.42");
+        trap.agentAddr = QHostAddress("192.0.2.1");
+        trap.genericTrap = GenericTrap::EnterpriseSpecific;
+        trap.specificTrap = 7;
+        trap.timeStamp = 555;
+        trap.varbinds = {VarBind{sysDescr0, Value::octetString(u"v1 box")}};
+        const Message msg{Version::V1, "public", trap};
+        const auto encoded = msg.encode();
+        QVERIFY(encoded.has_value());
+
+        QUdpSocket sender;
+        sender.writeDatagram(*encoded, QHostAddress::LocalHost, traps.localPort());
+
+        const auto n = waitFor(traps.next());
+        QVERIFY(n.has_value());
+        QCOMPARE(n->version, Version::V1);
+        QVERIFY(n->v1.has_value());
+        QCOMPARE(n->v1->specificTrap, 7);
+        QCOMPARE(n->sysUpTime, quint32(555));
+        // RFC 3584 §3.1: enterpriseSpecific -> enterprise.0.specific
+        QCOMPARE(n->trapOid, oid("1.3.6.1.4.1.42.0.7"));
+        QCOMPARE(n->varbinds.size(), 1);
+
+        // generic linkUp(3) -> 1.3.6.1.6.3.1.1.5.4
+        trap.genericTrap = GenericTrap::LinkUp;
+        const auto encoded2 = Message{Version::V1, "public", trap}.encode();
+        QVERIFY(encoded2.has_value());
+        sender.writeDatagram(*encoded2, QHostAddress::LocalHost, traps.localPort());
+        const auto n2 = waitFor(traps.next());
+        QVERIFY(n2.has_value());
+        QCOMPARE(n2->trapOid, oid("1.3.6.1.6.3.1.1.5.4"));
+    }
+
+    void trapListenerAcksInforms() {
+        QSnmpTrapListener traps;
+        QVERIFY(traps.start(QHostAddress::LocalHost, 0).has_value());
+
+        // Send the inform through a session so the ack is verified by the
+        // full retransmission machinery: success == ack arrived.
+        QSnmpSessionConfig cfg;
+        cfg.target = {QHostAddress(QHostAddress::LocalHost), traps.localPort()};
+        cfg.bindAddress = QHostAddress::LocalHost;
+        cfg.retry = {200ms, 1};
+        QSnmpSession sender(cfg);
+
+        const Oid linkDown = oid("1.3.6.1.6.3.1.1.5.3");
+        auto informTask = sender.sendInform(linkDown, {VarBind{sysDescr0, Value::integer(1)}});
+
+        const auto n = waitFor(traps.next());
+        QVERIFY(n.has_value());
+        QVERIFY(n->isInform);
+        QCOMPARE(n->trapOid, linkDown);
+        QCOMPARE(n->source.port, sender.transport().localPort());
+
+        const auto acked = waitFor(informTask);
+        QVERIFY2(acked.has_value(), qPrintable(acked ? QString() : acked.error().text()));
+        QCOMPARE(traps.informsAcked(), quint64(1));
+        QCOMPARE(sender.transport().stats().retransmissions, quint64(0)); // first ack, no retry needed
+    }
+
+    void trapListenerSkipsMalformedAndForeign() {
+        QSnmpTrapListener traps;
+        QVERIFY(traps.start(QHostAddress::LocalHost, 0).has_value());
+
+        QUdpSocket sender;
+        sender.writeDatagram(QByteArrayLiteral("not snmp at all"), QHostAddress::LocalHost, traps.localPort());
+
+        Pdu get;
+        get.type = PduType::GetRequest;
+        get.requestId = 1;
+        const auto stray = Message{Version::V2c, "public", get}.encode();
+        QVERIFY(stray.has_value());
+        sender.writeDatagram(*stray, QHostAddress::LocalHost, traps.localPort());
+
+        Pdu trap;
+        trap.type = PduType::TrapV2;
+        trap.varbinds = {VarBind{QSnmpSession::snmpTrapOidInstance(), Value::oid(oid("1.3.6.1.6.3.1.1.5.1"))}};
+        const auto real = Message{Version::V2c, "public", trap}.encode();
+        QVERIFY(real.has_value());
+        sender.writeDatagram(*real, QHostAddress::LocalHost, traps.localPort());
+
+        // next() must skip the garbage and the stray GetRequest, then
+        // deliver the actual trap.
+        const auto n = waitFor(traps.next());
+        QVERIFY(n.has_value());
+        QCOMPARE(n->trapOid, oid("1.3.6.1.6.3.1.1.5.1"));
+        QCOMPARE(traps.malformedCount(), quint64(1));
+        QCOMPARE(traps.ignoredCount(), quint64(1));
+    }
+
+    // ---- cancellation ------------------------------------------------
+
+    void walkCancelsPromptly() {
+        FakeAgent agent([n = quint64(0)](const Message & m) mutable -> std::optional<Message> {
+            ++n; // endless subtree, never terminates on its own
+            return respond(m, {VarBind{Oid{1, 3, 6, 1, 9, n}, Value::integer(1)}});
+        });
+        QSnmpSession session(configFor(agent));
+
+        std::stop_source stop;
+        QTimer::singleShot(50, [&stop] { stop.request_stop(); });
+        const auto r = waitFor(session.walk(Oid{1, 3, 6, 1, 9}, {.maxRepetitions = 1}, stop.get_token()));
+        QVERIFY(!r.has_value());
+        QVERIFY(r.error().isCancelled());
+        QCOMPARE(session.transport().pendingCount(), 0);
+    }
+};
+
+QTEST_GUILESS_MAIN(TestSession)
+#include "test_session.moc"
