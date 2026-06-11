@@ -825,6 +825,10 @@ struct QSnmpNotification {
 // SNMPv2-Traps and InformRequests; informs are acknowledged automatically
 // (Response with the same request-id and varbinds, sent from the bound
 // socket, RFC 3416 §4.2.7) before being surfaced.
+//
+// TODO: QtCoroutine grew QSignalStream (lossless co_await loops over
+// repeating signals) after this was written — investigate replacing the
+// pull-queue/next() plumbing here and in QSnmpDatagramListener with it.
 class QSnmpTrapListener {
 public:
     QSnmpTrapListener() = default;
