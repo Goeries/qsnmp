@@ -1,9 +1,4 @@
-# Requires clang-tidy >= 18.
-# Adapted from the asn1 repo's config, minus its std-style naming rules:
-# qsnmp follows QtCoroutine's Qt-flavored style (CamelCase types, camelCase
-# functions, m_ members) which readability-identifier-naming can't model
-# cleanly alongside the snake_case wire-layer types, so naming is left to
-# review.
+# Requires clang-tidy >= 20.
 ---
 Checks: >
   bugprone-*,

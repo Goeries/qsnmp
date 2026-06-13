@@ -6,9 +6,10 @@ on:
   pull_request:
 
 # Toolchain notes (see docs/compliance.md appendix B for the test layout):
-# - g++-14 is required: asn1 needs GCC >= 14.2; clang 18 with this
-#   libstdc++ loses <expected> entirely. Keep clang compile jobs out until
-#   clang >= 19 is validated against the asn1 submodule.
+# - g++-14 is required: asn1 needs GCC >= 14.2; clang < 20 with this
+#   libstdc++ loses <expected> entirely (libstdc++-14 gates std::expected on
+#   __cpp_concepts >= 202002L, which clang only reports from 20). Keep clang
+#   compile jobs out until clang >= 20 is validated against the asn1 submodule.
 # - Ubuntu 24.04 system Qt (qt6-base-dev = Qt 6.4-compatible API surface)
 #   matches the project's minimum Qt target; Core/Network/Test only, no GUI.
 
@@ -16,7 +17,7 @@ jobs:
   format:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install clang-format
         run: sudo apt-get update && sudo apt-get install -y clang-format-18
       - name: Check formatting
@@ -27,7 +28,7 @@ jobs:
   gcc:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install toolchain
@@ -44,7 +45,7 @@ jobs:
   asan:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install toolchain
@@ -66,7 +67,7 @@ jobs:
   tsan:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install toolchain
@@ -98,7 +99,7 @@ jobs:
   interop:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install toolchain
@@ -124,7 +125,7 @@ jobs:
   tidy:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Install toolchain
