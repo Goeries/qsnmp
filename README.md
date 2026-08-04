@@ -5,7 +5,7 @@
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](https://en.cppreference.com/w/cpp/23)
 ![Qt6](https://img.shields.io/badge/Qt-6-41cd52.svg)
 
-> **Status: v0.1.0.** The Manager surface — the `QSnmpSession` verbs,
+> **Status: v0.2.0.** The Manager surface — the `QSnmpSession` verbs,
 > `Value`, `Oid` and `QSnmpError` — is stable as of the first tagged
 > release; while the project is pre-1.0, breaking changes to it bump the
 > minor version. The Agent (v1/v2c/v3) works and is tested (unit + pysnmp
