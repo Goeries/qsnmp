@@ -17,10 +17,12 @@
 // must outlive those coroutines.
 #pragma once
 
+#include <algorithm>
 #include <expected>
 #include <optional>
 #include <stop_token>
 #include <utility>
+#include <vector>
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QRandomGenerator>
@@ -261,6 +263,14 @@ struct QSnmpSessionConfig {
     QByteArray contextName; // v3 contextName (default: the empty context)
 };
 
+struct QSnmpGetAllOptions {
+    // Upper bound of OIDs per GET request. getAll splits its input into
+    // chunks of this size and issues them concurrently; the default keeps
+    // typical requests well under path-MTU-sized datagrams, mirroring
+    // walk's maxRepetitions default [compliance TM-5].
+    qsizetype maxPerRequest = 20;
+};
+
 struct QSnmpWalkOptions {
     // GetBulk max-repetitions per iteration (v2c). Kept modest by default
     // so responses stay well under typical path MTUs [compliance TM-5].
@@ -331,6 +341,56 @@ public:
         pdu.type = PduType::SetRequest;
         pdu.varbinds = std::move(varbinds);
         return request(std::move(pdu), st);
+    }
+
+    // Multi-OID get for OID lists of any size (RFC 3416 §4.2.1 puts no
+    // limit on varbinds per PDU, but datagrams and agents do): splits the
+    // input into GET PDUs of at most options.maxPerRequest varbinds,
+    // issues the chunks concurrently on this session, and returns the
+    // merged varbind list in request order. A tooBig agent error — or, on
+    // v3, a request exceeding the negotiated msgMaxSize — halves the
+    // offending chunk and retries, down to single-OID requests whose
+    // tooBig is surfaced. Per-varbind exceptions are preserved, as for
+    // get(). Any other error fails the whole call with the root-cause
+    // error; still-running chunks are cancelled.
+    QtCoroutine::QTask<SnmpResult<QList<VarBind>>> getAll(QList<Oid> oids, QSnmpGetAllOptions options = {},
+                                                          std::stop_token st = {}) {
+        const qsizetype chunkSize = std::max<qsizetype>(1, options.maxPerRequest);
+        if (oids.isEmpty())
+            co_return QList<VarBind>{};
+        if (oids.size() <= chunkSize)
+            co_return co_await getSplitOnTooBig(std::move(oids), st);
+
+        // One eagerly-started task per chunk; the transport correlates any
+        // number of in-flight requests. A chunk that fails hard stops the
+        // others through the shared stop source (chained to the caller's
+        // token), so getAll never keeps hammering a dead agent.
+        std::stop_source stop;
+        std::stop_callback chain(st, [&stop] { stop.request_stop(); });
+
+        std::vector<QtCoroutine::QTask<SnmpResult<QList<VarBind>>>> chunks;
+        chunks.reserve(static_cast<std::size_t>((oids.size() + chunkSize - 1) / chunkSize));
+        for (qsizetype i = 0; i < oids.size(); i += chunkSize)
+            chunks.push_back(getAllChunk(oids.mid(i, chunkSize), stop));
+
+        // GET responses echo their request's varbind order, so contiguous
+        // chunks merged in chunk order restore the input order exactly.
+        QList<VarBind> merged;
+        merged.reserve(oids.size());
+        std::optional<QSnmpError> firstError;
+        for (auto & chunk : chunks) {
+            auto result = co_await chunk;
+            if (!result) {
+                // Keep the root cause, not the cancellations it induced.
+                if (!firstError || (firstError->isCancelled() && !result.error().isCancelled()))
+                    firstError = std::move(result.error());
+            } else if (!firstError) {
+                merged.append(std::move(*result));
+            }
+        }
+        if (firstError)
+            co_return std::unexpected(std::move(*firstError));
+        co_return merged;
     }
 
     // Retrieves the subtree under `root`: getNext iteration on v1 (where a
@@ -429,6 +489,44 @@ private:
         for (Oid & oid : oids)
             pdu.varbinds.append(VarBind{std::move(oid), Value::null()});
         return pdu;
+    }
+
+    // tooBig from the agent (RFC 3416 §4.2.1) or, before any send, an
+    // encoded request over the peer's negotiated msgMaxSize (v3): both
+    // mean "this request must shrink".
+    [[nodiscard]] static bool requestTooBig(const QSnmpError & e) {
+        if (e.kind() == QSnmpError::Kind::AgentError && e.errorStatus() == ErrorStatus::TooBig)
+            return true;
+        return e.kind() == QSnmpError::Kind::Transport && e.transportError() &&
+               e.transportError()->kind == TransportErrorKind::MessageTooLarge;
+    }
+
+    // get() that recovers from tooBig by recursive halving. Recovery is
+    // sequential within a chunk — no request floods against an agent that
+    // just declared itself overloaded.
+    QtCoroutine::QTask<SnmpResult<QList<VarBind>>> getSplitOnTooBig(QList<Oid> oids, std::stop_token st) {
+        auto result = co_await get(oids, st);
+        if (result || oids.size() < 2 || !requestTooBig(result.error()))
+            co_return result;
+        const qsizetype mid = oids.size() / 2;
+        auto left = co_await getSplitOnTooBig(oids.mid(0, mid), st);
+        if (!left)
+            co_return left;
+        auto right = co_await getSplitOnTooBig(oids.mid(mid), st);
+        if (!right)
+            co_return right;
+        left->append(std::move(*right));
+        co_return left;
+    }
+
+    // One getAll chunk: a hard failure stops the sibling chunks. The stop
+    // source lives in getAll's frame, which awaits every chunk before
+    // returning.
+    QtCoroutine::QTask<SnmpResult<QList<VarBind>>> getAllChunk(QList<Oid> oids, std::stop_source & stop) {
+        auto result = co_await getSplitOnTooBig(std::move(oids), stop.get_token());
+        if (!result && !result.error().isCancelled())
+            stop.request_stop();
+        co_return result;
     }
 
     // The shared verb core: allocate id, encode, send with retries, decode

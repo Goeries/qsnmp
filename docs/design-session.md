@@ -60,6 +60,30 @@ Response PDU type, request-id echo [CC-1], version echo, community match →
 error-status mapping → varbinds
 ```
 
+### getAll(oids, options)
+
+Chunked multi-OID get for lists of any size. The input splits into
+contiguous chunks of at most `options.maxPerRequest` (default 20, the
+same MTU reasoning as walk's `maxRepetitions` [TM-5]); every chunk is a
+normal GET, all chunks issued concurrently over the one session (the
+transport's request-id correlation keeps them apart). GET responses echo
+their request's varbind order (RFC 3416 §4.2.1), so concatenating chunk
+results in chunk order restores the input order exactly — regardless of
+completion order.
+
+Size recovery: a `tooBig` agent error — or, on v3, the local
+`MessageTooLarge` for a request over the negotiated msgMaxSize — halves
+the chunk and retries, recursively, down to single-varbind requests
+whose `tooBig` is surfaced as the call's error. Recovery is sequential
+*within* a chunk: no request floods against an agent that just declared
+itself overloaded.
+
+Failure semantics: per-varbind v2c exceptions pass through, as for
+`get()`. Any hard error fails the whole call — the failing chunk
+requests stop on a stop source shared by all chunks (chained to the
+caller's token), the siblings settle as cancelled, and the root-cause
+error, not the induced cancellations, is returned.
+
 ### walk(root, options)
 
 - v1: `getNext` iteration; an `AgentError{noSuchName}` **terminates the
@@ -171,6 +195,10 @@ mode). Covers: peekRequestId round-trips (positive/negative/boundary ids,
 v1-trap and garbage rejection, full truncation sweep), all four verbs
 (+v1), GetBulk field encoding, AgentError mapping with errorOid
 resolution, per-varbind exceptions, timeout/retransmission counting,
+getAll (chunk split + in-order merge, out-of-order completion via a
+dropped-then-retransmitted chunk, tooBig halving with exact request
+count, single-OID tooBig surfacing, root-cause error over induced
+cancellations, exception passthrough, empty input),
 community and PDU-type mismatches, v2c bulk walk across batches with
 subtree exit, v1 walk with noSuchName termination, non-increasing-OID
 guard, maxResults cap, inform standard-varbind injection + ack await +

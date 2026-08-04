@@ -5,6 +5,7 @@
 // shallow peekRequestId used for transport correlation.
 #include <QtTest/QtTest>
 
+#include <algorithm>
 #include <array>
 #include <thread>
 
@@ -399,6 +400,153 @@ private slots:
         const auto r = waitFor(session.get({sysDescr0}));
         QVERIFY(!r.has_value());
         QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+    }
+
+    // ---- getAll -----------------------------------------------------
+
+    void getAllChunksAndMergesInOrder() {
+        QList<qsizetype> sizes;
+        FakeAgent agent([&sizes](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            sizes.append(req.varbinds.size());
+            QList<VarBind> out;
+            for (const VarBind & vb : req.varbinds)
+                out.append(VarBind{vb.oid, Value::integer(static_cast<qint32>(vb.oid.arcs().back()))});
+            return respond(m, std::move(out));
+        });
+        QSnmpSession session(configFor(agent));
+
+        QList<Oid> oids;
+        for (quint64 i = 0; i < 5; ++i)
+            oids.append(Oid{1, 3, 6, 1, 4, 1, 4242, 1, i});
+        const auto r = waitFor(session.getAll(oids, {.maxPerRequest = 2}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 5);
+        for (qsizetype i = 0; i < r->size(); ++i) {
+            QCOMPARE(r->at(i).oid, oids[i]);
+            QCOMPARE(r->at(i).value.integer(), std::optional<qint32>(static_cast<qint32>(i)));
+        }
+        std::ranges::sort(sizes);
+        QCOMPARE(sizes, (QList<qsizetype>{1, 2, 2}));
+    }
+
+    void getAllMergesOutOfOrderCompletions() {
+        // The first chunk's first delivery is dropped, so its response
+        // arrives only on retransmission — after the second chunk has long
+        // completed. The merge must still restore request order.
+        const Oid slow{1, 3, 6, 1, 4, 1, 4242, 2, 1};
+        const Oid fast{1, 3, 6, 1, 4, 1, 4242, 2, 2};
+        bool dropped = false;
+        FakeAgent agent([&dropped, slow](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.varbinds.first().oid == slow && !dropped) {
+                dropped = true;
+                return std::nullopt;
+            }
+            QList<VarBind> out;
+            for (const VarBind & vb : req.varbinds)
+                out.append(VarBind{vb.oid, Value::integer(static_cast<qint32>(vb.oid.arcs().back()))});
+            return respond(m, std::move(out));
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.getAll({slow, fast}, {.maxPerRequest = 1}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 2);
+        QCOMPARE(r->at(0).oid, slow);
+        QCOMPARE(r->at(1).oid, fast);
+        QVERIFY(dropped);
+    }
+
+    void getAllRecoversFromTooBigByHalving() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.varbinds.size() > 2)
+                return respond(m, {}, ErrorStatus::TooBig);
+            QList<VarBind> out;
+            for (const VarBind & vb : req.varbinds)
+                out.append(VarBind{vb.oid, Value::integer(1)});
+            return respond(m, std::move(out));
+        });
+        QSnmpSession session(configFor(agent));
+
+        QList<Oid> oids;
+        for (quint64 i = 0; i < 8; ++i)
+            oids.append(Oid{1, 3, 6, 1, 4, 1, 4242, 3, i});
+        const auto r = waitFor(session.getAll(oids, {.maxPerRequest = 8}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 8);
+        for (qsizetype i = 0; i < 8; ++i)
+            QCOMPARE(r->at(i).oid, oids[i]);
+        // 8 (tooBig) → 4+4 (tooBig ×2) → 2+2+2+2 (answered): 7 requests.
+        QCOMPARE(agent.received(), 7);
+    }
+
+    void getAllSurfacesSingleOidTooBig() {
+        FakeAgent agent(
+            [](const Message & m) -> std::optional<Message> { return respond(m, {}, ErrorStatus::TooBig); });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.getAll({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::AgentError);
+        QCOMPARE(r.error().errorStatus(), ErrorStatus::TooBig);
+    }
+
+    void getAllFailsOnHardErrorAndKeepsRootCause() {
+        const Oid bad{1, 3, 6, 1, 4, 1, 4242, 4, 2};
+        FakeAgent agent([bad](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            for (const VarBind & vb : req.varbinds)
+                if (vb.oid == bad)
+                    return respond(m, req.varbinds, ErrorStatus::GenErr, 1);
+            QList<VarBind> out;
+            for (const VarBind & vb : req.varbinds)
+                out.append(VarBind{vb.oid, Value::integer(1)});
+            return respond(m, std::move(out));
+        });
+        QSnmpSession session(configFor(agent));
+
+        QList<Oid> oids;
+        for (quint64 i = 0; i < 4; ++i)
+            oids.append(Oid{1, 3, 6, 1, 4, 1, 4242, 4, i});
+        const auto r = waitFor(session.getAll(oids, {.maxPerRequest = 1}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::AgentError);
+        QCOMPARE(r.error().errorStatus(), ErrorStatus::GenErr);
+        QVERIFY(!r.error().isCancelled());
+    }
+
+    void getAllPreservesPerVarbindExceptions() {
+        FakeAgent agent([](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            QList<VarBind> out;
+            for (const VarBind & vb : req.varbinds)
+                out.append(VarBind{vb.oid, vb.oid.arcs().back() == 1 ? Value::noSuchInstance() : Value::integer(7)});
+            return respond(m, std::move(out));
+        });
+        QSnmpSession session(configFor(agent));
+
+        QList<Oid> oids;
+        for (quint64 i = 0; i < 3; ++i)
+            oids.append(Oid{1, 3, 6, 1, 4, 1, 4242, 5, i});
+        const auto r = waitFor(session.getAll(oids, {.maxPerRequest = 2}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 3);
+        QCOMPARE(r->at(1).value.type(), Value::Type::NoSuchInstance);
+        QVERIFY(r->at(1).value.isException());
+        QCOMPARE(r->at(0).value.integer(), std::optional<qint32>(7));
+        QCOMPARE(r->at(2).value.integer(), std::optional<qint32>(7));
+    }
+
+    void getAllEmptyInputSendsNothing() {
+        FakeAgent agent([](const Message &) -> std::optional<Message> { return std::nullopt; });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.getAll({}));
+        QVERIFY(r.has_value());
+        QVERIFY(r->isEmpty());
+        QCOMPARE(agent.received(), 0);
     }
 
     // ---- walk -------------------------------------------------------
