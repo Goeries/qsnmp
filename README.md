@@ -13,7 +13,7 @@
 
 An ergonomic, RFC-compliant asynchronous SNMP library for C++23 and Qt 6,
 providing both an SNMP **Manager** (v1, v2c, v3/USM) and an SNMP **Agent**
-(v1, v2c). Header-only, built on [asn1](https://github.com/Goeries/asn1)
+(v1, v2c, v3/USM). Header-only, built on [asn1](https://github.com/Goeries/asn1)
 (BER codec) and [QtCoroutine](https://github.com/Goeries/qtcoroutine)
 (C++23 coroutines for Qt), with `QUdpSocket` as the transport.
 
@@ -301,7 +301,7 @@ Configure with `-DQSNMP_BUILD_EXAMPLES=ON`:
 - `docs/design-session.md` — Manager session, error mapping, trap listener
 - `docs/design-codec.md` — value types and wire format on top of asn1
 - `docs/design-agent.md` — agent engine
-- `docs/design-v3-usm.md` — SNMPv3/USM (in progress)
+- `docs/design-v3-usm.md` — SNMPv3/USM
 - `docs/compliance.md` — RFC requirement matrix with test cross-references
 
 ## Using the library
@@ -315,6 +315,7 @@ onto the path and linking Qt.
 
 ```sh
 git submodule add https://github.com/Goeries/qsnmp.git external/qsnmp
+git -C external/qsnmp checkout v0.2.0           # pin a release
 git -C external/qsnmp submodule update --init   # pulls asn1 + qtcoroutine
 ```
 
@@ -329,6 +330,7 @@ target_link_libraries(myapp PRIVATE qsnmp::qsnmp)
 include(FetchContent)
 FetchContent_Declare(qsnmp
     GIT_REPOSITORY https://github.com/Goeries/qsnmp.git
+    GIT_TAG v0.2.0
     GIT_SUBMODULES_RECURSE ON
 )
 FetchContent_MakeAvailable(qsnmp)
@@ -350,7 +352,7 @@ so the parent project's pins win and nothing is built twice.
 ## Requirements
 
 - C++23 — GCC >= 14.2 (Clang 18 with libstdc++ lacks `std::expected`)
-- Qt 6 (Core, Network; Test for the test suite)
+- Qt 6.4+ (Core, Network; Test for the test suite)
 - CMake 3.22+
 - OpenSSL 3.x (optional, for SNMPv3 privacy)
 
