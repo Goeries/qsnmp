@@ -5,9 +5,11 @@
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](https://en.cppreference.com/w/cpp/23)
 ![Qt6](https://img.shields.io/badge/Qt-6-41cd52.svg)
 
-> **Status: under construction.** The Manager (v1/v2c/v3) and Agent
-> (v1/v2c) APIs below work and are tested (unit + pysnmp interop). Nothing
-> is stable until a tagged release.
+> **Status: v0.1.0.** The Manager surface — the `QSnmpSession` verbs,
+> `Value`, `Oid` and `QSnmpError` — is stable as of the first tagged
+> release; while the project is pre-1.0, breaking changes to it bump the
+> minor version. The Agent (v1/v2c/v3) works and is tested (unit + pysnmp
+> interop) but its API may still change shape.
 
 An ergonomic, RFC-compliant asynchronous SNMP library for C++23 and Qt 6,
 providing both an SNMP **Manager** (v1, v2c, v3/USM) and an SNMP **Agent**
