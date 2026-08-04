@@ -14,11 +14,14 @@
 #include <array>
 #include <cstddef>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <variant>
 
 #include <QtCore/QByteArray>
+#include <QtCore/QByteArrayView>
+#include <QtCore/QJsonValue>
 #include <QtCore/QString>
 #include <QtNetwork/QHostAddress>
 
@@ -39,6 +42,24 @@ template<class... Ts>
 struct overloaded : Ts... {
     using Ts::operator()...;
 };
+
+// Lowercase colon-separated hex pairs ("aa:bb:0c") — the canonical
+// rendering of non-textual octets in Value::toJson and tc::colonHex.
+inline QString toColonHex(QByteArrayView bytes) {
+    static constexpr char16_t digits[] = u"0123456789abcdef";
+    QString out;
+    if (bytes.isEmpty())
+        return out;
+    out.reserve(bytes.size() * 3 - 1);
+    for (qsizetype i = 0; i < bytes.size(); ++i) {
+        if (i)
+            out.append(u':');
+        const auto b = static_cast<quint8>(bytes[i]);
+        out.append(QChar(digits[b >> 4]));
+        out.append(QChar(digits[b & 0xF]));
+    }
+    return out;
+}
 
 } // namespace detail
 
@@ -184,6 +205,51 @@ public:
             return QStringLiteral("noSuchInstance");
         case Type::EndOfMibView:
             return QStringLiteral("endOfMibView");
+        }
+        Q_UNREACHABLE();
+    }
+
+    // Canonical JSON projection — the decode rules live beside the type
+    // system so every downstream consumer agrees on one mapping:
+    //   Integer / Counter32 / Gauge32 / TimeTicks -> number (TimeTicks
+    //     stays raw centiseconds; presentation owns duration formatting)
+    //   Counter64 -> number, qint64-exact in Qt JSON; above 2^63-1 (half-
+    //     wrapped counters) a decimal string — a documented edge
+    //   OctetString -> string: UTF-8 when valid, else colon-hex "aa:bb:0c"
+    //   Oid -> dotted-decimal string; IpAddress -> dotted-quad string
+    //   Opaque -> colon-hex string, always
+    //   Null / v2c exceptions -> nullopt: a missing datum, not JSON null
+    [[nodiscard]] std::optional<QJsonValue> toJson() const {
+        switch (type_) {
+        case Type::Null:
+        case Type::NoSuchObject:
+        case Type::NoSuchInstance:
+        case Type::EndOfMibView:
+            return std::nullopt;
+        case Type::Integer:
+            return QJsonValue(std::get<qint32>(data_));
+        case Type::Counter32:
+        case Type::Gauge32:
+        case Type::TimeTicks:
+            return QJsonValue(static_cast<qint64>(std::get<quint32>(data_)));
+        case Type::Counter64: {
+            const quint64 v = std::get<quint64>(data_);
+            if (v <= static_cast<quint64>(std::numeric_limits<qint64>::max()))
+                return QJsonValue(static_cast<qint64>(v));
+            return QJsonValue(QString::number(v));
+        }
+        case Type::OctetString: {
+            const QByteArray & b = std::get<QByteArray>(data_);
+            if (b.isValidUtf8())
+                return QJsonValue(QString::fromUtf8(b));
+            return QJsonValue(detail::toColonHex(b));
+        }
+        case Type::Opaque:
+            return QJsonValue(detail::toColonHex(std::get<QByteArray>(data_)));
+        case Type::Oid:
+            return QJsonValue(std::get<class Oid>(data_).toString());
+        case Type::IpAddress:
+            return QJsonValue(std::get<QHostAddress>(data_).toString());
         }
         Q_UNREACHABLE();
     }

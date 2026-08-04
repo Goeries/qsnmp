@@ -129,6 +129,39 @@ private slots:
         QCOMPARE(Value::noSuchInstance().toString(), QStringLiteral("noSuchInstance"));
     }
 
+    void valueToJson() {
+        const auto json = [](const QJsonValue & v) { return std::optional<QJsonValue>(v); };
+
+        QCOMPARE(Value::integer(-42).toJson(), json(-42));
+        QCOMPARE(Value::counter32(4294967295U).toJson(), json(qint64(4294967295)));
+        QCOMPARE(Value::gauge32(7).toJson(), json(7));
+        QCOMPARE(Value::timeTicks(8675309).toJson(), json(8675309)); // raw centiseconds
+
+        // Counter64 is qint64-exact in Qt JSON, not double: 2^53 + 1 survives.
+        QCOMPARE(Value::counter64((1ULL << 53) + 1).toJson(), json(qint64((1ULL << 53) + 1)));
+        QCOMPARE(Value::counter64(9223372036854775807ULL).toJson(), json(qint64(9223372036854775807LL)));
+        // Above 2^63-1 (half-wrapped counters): decimal string, the documented edge.
+        QCOMPARE(Value::counter64(9223372036854775808ULL).toJson(), json(QStringLiteral("9223372036854775808")));
+        QCOMPARE(Value::counter64(18446744073709551615ULL).toJson(), json(QStringLiteral("18446744073709551615")));
+
+        // OctetString: UTF-8 when valid — else colon-hex.
+        QCOMPARE(Value::octetString(QStringLiteral("héllo")).toJson(), json(QStringLiteral("héllo")));
+        QCOMPARE(Value::octetString(QByteArray()).toJson(), json(QString()));
+        QCOMPARE(Value::octetString(QByteArray("\xaa\xbb\x0c", 3)).toJson(), json(QStringLiteral("aa:bb:0c")));
+        // Opaque: always colon-hex, even when printable.
+        QCOMPARE(Value::opaque(QByteArrayLiteral("AB")).toJson(), json(QStringLiteral("41:42")));
+
+        QCOMPARE(Value::oid(Oid{1, 3, 6, 1, 2, 1, 1, 1, 0}).toJson(), json(QStringLiteral("1.3.6.1.2.1.1.1.0")));
+        QCOMPARE(Value::ipAddress(QHostAddress(QStringLiteral("192.0.2.1"))).toJson(),
+                 json(QStringLiteral("192.0.2.1")));
+
+        // Null and the v2c exceptions are a missing datum, not JSON null.
+        QCOMPARE(Value::null().toJson(), std::optional<QJsonValue>{});
+        QCOMPARE(Value::noSuchObject().toJson(), std::optional<QJsonValue>{});
+        QCOMPARE(Value::noSuchInstance().toJson(), std::optional<QJsonValue>{});
+        QCOMPARE(Value::endOfMibView().toJson(), std::optional<QJsonValue>{});
+    }
+
     // ---- Message round-trips against the wire KATs ---------------------------- //
 
     void encodeMatchesKnownAnswer() {

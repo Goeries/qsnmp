@@ -145,6 +145,19 @@ runs through the codec (`asn1::error` with byte offsets) and the transport.
 Non-coroutine code consumes tasks via `.then()` / `.onError()` /
 `.toFuture()`, or blocks with `QtCoroutine::waitFor()` (CLI tools, tests).
 
+## Canonical JSON projection
+
+`Value::toJson()` maps every ObjectSyntax alternative onto one documented
+JSON shape, so exporters, dashboards and config-driven decoders agree on a
+single table instead of each reinventing it: the integral types project as
+numbers (TimeTicks stays raw centiseconds — presentation owns duration
+formatting), Counter64 is qint64-exact with a decimal-string fallback above
+2^63−1 (half-wrapped counters, a documented edge), OctetString becomes a
+UTF-8 string when valid and colon-hex (`"aa:bb:0c"`) otherwise, Opaque is
+always colon-hex, and Oid / IpAddress render as dotted strings. Null and
+the v2c exceptions return `std::nullopt` — a missing datum, not JSON
+`null`.
+
 ## Thread affinity
 
 qsnmp follows QtCoroutine's threading contract: **a session, transport,

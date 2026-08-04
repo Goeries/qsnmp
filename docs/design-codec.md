@@ -97,7 +97,12 @@ Q-prefix), fully owning (no views escape), Qt-bridged.
   several SNMP types share a C++ representation; optional-returning typed
   getters; `toString()` for diagnostics; `type()` / `isException()`.
   QHostAddress is the IpAddress representation (ratified decision #2 — the
-  single INTERFACE target already links Qt6::Network).
+  single INTERFACE target already links Qt6::Network). `toJson()` is the
+  canonical JSON projection: numbers for the integral types (TimeTicks raw
+  centiseconds; Counter64 qint64-exact, decimal string above 2^63−1),
+  UTF-8-or-colon-hex OctetString, always-colon-hex Opaque, dotted Oid /
+  IpAddress strings, and `std::nullopt` for Null and the v2c exceptions
+  (a missing datum, not JSON null).
 - **`qsnmp::VarBind { Oid oid; Value value; }`**
 - **`qsnmp::Pdu`** — one struct for all eight non-trap PDU types
   (`PduType type` discriminates); GetBulk carries `nonRepeaters` /
