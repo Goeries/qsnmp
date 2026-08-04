@@ -1,4 +1,5 @@
-// Tests for the public message layer: Oid, Value, Pdu/TrapPduV1, Message.
+// Tests for the public message layer: Oid, Value (incl. the canonical
+// JSON projection and the SNMPv2-TC helpers), Pdu/TrapPduV1, Message.
 //
 // The wire KATs are re-checked here through the Qt-facing API to prove the
 // two layers agree byte-for-byte; ownership tests prove the public API never
@@ -6,6 +7,7 @@
 #include <QtTest/QtTest>
 
 #include <qsnmp/message.hpp>
+#include <qsnmp/textualconventions.hpp>
 
 using namespace qsnmp;
 
@@ -160,6 +162,82 @@ private slots:
         QCOMPARE(Value::noSuchObject().toJson(), std::optional<QJsonValue>{});
         QCOMPARE(Value::noSuchInstance().toJson(), std::optional<QJsonValue>{});
         QCOMPARE(Value::endOfMibView().toJson(), std::optional<QJsonValue>{});
+    }
+
+    // ---- SNMPv2-TC helpers (RFC 2579) --------------------------------------- //
+
+    void tcTruthValue() {
+        QCOMPARE(tc::truthValue(Value::integer(1)), std::optional<bool>(true));
+        QCOMPARE(tc::truthValue(Value::integer(2)), std::optional<bool>(false));
+        // Out-of-range integers and wrong types are missing data, not false.
+        QCOMPARE(tc::truthValue(Value::integer(0)), std::nullopt);
+        QCOMPARE(tc::truthValue(Value::integer(3)), std::nullopt);
+        QCOMPARE(tc::truthValue(Value::octetString(QStringLiteral("1"))), std::nullopt);
+        QCOMPARE(tc::truthValue(Value::gauge32(1)), std::nullopt);
+    }
+
+    void tcMacAddress() {
+        const QByteArray mac("\x00\x1a\x2b\x3c\x4d\x5e", 6);
+        QCOMPARE(tc::macAddress(Value::octetString(mac)), std::optional<QString>(QStringLiteral("00:1a:2b:3c:4d:5e")));
+        QCOMPARE(tc::macAddress(Value::octetString(mac.left(5))), std::nullopt); // wrong length
+        QCOMPARE(tc::macAddress(Value::octetString(mac + '\x00')), std::nullopt);
+        QCOMPARE(tc::macAddress(Value::opaque(mac)), std::nullopt); // MacAddress is OCTET STRING
+        QCOMPARE(tc::macAddress(Value::integer(6)), std::nullopt);
+    }
+
+    void tcDateAndTime() {
+        // 2026-08-04 13:45:30.5 — 8-octet form: local time, zone unspecified.
+        const QByteArray base("\x07\xea\x08\x04\x0d\x2d\x1e\x05", 8);
+        const auto local = tc::dateAndTime(Value::octetString(base));
+        QVERIFY(local.has_value());
+        QCOMPARE(local->date(), QDate(2026, 8, 4));
+        QCOMPARE(local->time(), QTime(13, 45, 30, 500));
+        QCOMPARE(local->timeSpec(), Qt::LocalTime);
+
+        // 11-octet form carries a UTC offset ("+02:00").
+        const auto offset = tc::dateAndTime(Value::octetString(base + QByteArray("+\x02\x00", 3)));
+        QVERIFY(offset.has_value());
+        QCOMPARE(offset->timeSpec(), Qt::OffsetFromUTC);
+        QCOMPARE(offset->offsetFromUtc(), 7200);
+        QCOMPARE(offset->time(), QTime(13, 45, 30, 500));
+        const auto negative = tc::dateAndTime(Value::octetString(base + QByteArray("-\x0b\x1e", 3)));
+        QVERIFY(negative.has_value());
+        QCOMPARE(negative->offsetFromUtc(), -(11 * 3600 + 30 * 60));
+
+        // The leap second (seconds = 60) normalizes to the following :00.
+        const QByteArray leap("\x07\xe9\x0c\x1f\x17\x3b\x3c\x00", 8);
+        const auto normalized = tc::dateAndTime(Value::octetString(leap));
+        QVERIFY(normalized.has_value());
+        QCOMPARE(*normalized, QDateTime(QDate(2026, 1, 1), QTime(0, 0)));
+
+        // Range and shape violations are missing data.
+        QByteArray bad = base;
+        bad[2] = '\x0d'; // month 13
+        QCOMPARE(tc::dateAndTime(Value::octetString(bad)), std::nullopt);
+        bad = base;
+        bad[3] = '\x00'; // day 0
+        QCOMPARE(tc::dateAndTime(Value::octetString(bad)), std::nullopt);
+        bad = base;
+        bad[2] = '\x02';
+        bad[3] = '\x1e'; // February 30th: fields in range, date invalid
+        QCOMPARE(tc::dateAndTime(Value::octetString(bad)), std::nullopt);
+        QCOMPARE(tc::dateAndTime(Value::octetString(base.left(7))), std::nullopt);  // 7 octets
+        QCOMPARE(tc::dateAndTime(Value::octetString(base + '\x00')), std::nullopt); // 9 octets
+        QCOMPARE(tc::dateAndTime(Value::octetString(base + QByteArray("x\x02\x00", 3))),
+                 std::nullopt); // direction must be +/-
+        QCOMPARE(tc::dateAndTime(Value::octetString(base + QByteArray("+\x0e\x00", 3))),
+                 std::nullopt); // offset hours > 13
+        QCOMPARE(tc::dateAndTime(Value::opaque(base)), std::nullopt);
+    }
+
+    void tcColonHex() {
+        // Forced hex — even for valid UTF-8 (unlike Value::toJson's default).
+        QCOMPARE(tc::colonHex(Value::octetString(QByteArrayLiteral("AB"))),
+                 std::optional<QString>(QStringLiteral("41:42")));
+        QCOMPARE(tc::colonHex(Value::opaque(QByteArray("\x9f\x78", 2))),
+                 std::optional<QString>(QStringLiteral("9f:78")));
+        QCOMPARE(tc::colonHex(Value::octetString(QByteArray())), std::optional<QString>(QString()));
+        QCOMPARE(tc::colonHex(Value::integer(7)), std::nullopt);
     }
 
     // ---- Message round-trips against the wire KATs ---------------------------- //

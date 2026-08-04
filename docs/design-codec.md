@@ -103,6 +103,14 @@ Q-prefix), fully owning (no views escape), Qt-bridged.
   UTF-8-or-colon-hex OctetString, always-colon-hex Opaque, dotted Oid /
   IpAddress strings, and `std::nullopt` for Null and the v2c exceptions
   (a missing datum, not JSON null).
+- **`qsnmp::tc`** (textualconventions.hpp) — SNMPv2-TC decode helpers
+  (RFC 2579), pure functions over `Value` returning `std::nullopt` on any
+  type/range mismatch: `truthValue` (1/2 → bool, nothing else), `macAddress`
+  (exactly 6 octets → colon-hex), `dateAndTime` (8/11 octets →
+  range-validated `QDateTime`; 11-octet UTC offset → `Qt::OffsetFromUTC`,
+  8-octet zone-unspecified → `Qt::LocalTime`; leap second 60 normalizes to
+  the following :00), `colonHex` (forced hex rendering, shared with
+  `Value::toJson` via `detail::toColonHex`).
 - **`qsnmp::VarBind { Oid oid; Value value; }`**
 - **`qsnmp::Pdu`** — one struct for all eight non-trap PDU types
   (`PduType type` discriminates); GetBulk carries `nonRepeaters` /

@@ -158,6 +158,15 @@ always colon-hex, and Oid / IpAddress render as dotted strings. Null and
 the v2c exceptions return `std::nullopt` — a missing datum, not JSON
 `null`.
 
+For the SNMPv2-TC textual conventions that need real decoding, `qsnmp::tc`
+(`qsnmp/textualconventions.hpp`) provides pure helpers over `Value`:
+`tc::truthValue` (RFC 2579 INTEGER 1/2 → `bool`; anything else is a missing
+datum, not `false`), `tc::macAddress` (6-octet OCTET STRING →
+`"aa:bb:cc:dd:ee:ff"`), `tc::dateAndTime` (8/11-octet DateAndTime →
+range-validated `QDateTime`, UTC offset preserved — render ISO 8601 with
+`toString(Qt::ISODate)`), and `tc::colonHex` (force the hex rendering even
+for valid UTF-8).
+
 ## Thread affinity
 
 qsnmp follows QtCoroutine's threading contract: **a session, transport,
