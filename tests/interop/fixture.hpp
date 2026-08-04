@@ -1,9 +1,11 @@
 // Interop test fixtures: spawn pysnmp helper processes and talk to them.
 //
 // Python resolution (in order): QSNMP_INTEROP_PYTHON env var (set by the CI
-// interop job), the development venv at /tmp/qsnmp-research/venv/bin/python,
-// then "python3" from PATH. Tests QSKIP when no python with pysnmp/pyasn1 is
-// available — visible as a skip, never silently green.
+// interop job), a local venv at tests/interop/.venv (create it with
+//   python3 -m venv tests/interop/.venv
+//   tests/interop/.venv/bin/pip install -r tests/interop/requirements.txt
+// ), then "python3" from PATH. Tests QSKIP when no python with
+// pysnmp/pyasn1 is available — visible as a skip, never silently green.
 #pragma once
 
 #include <QCoreApplication>
@@ -16,16 +18,6 @@
 
 namespace qsnmp_interop {
 
-inline QString pythonExecutable() {
-    const QByteArray env = qgetenv("QSNMP_INTEROP_PYTHON");
-    if (!env.isEmpty())
-        return QString::fromLocal8Bit(env);
-    const QString venv = QStringLiteral("/tmp/qsnmp-research/venv/bin/python");
-    if (QFileInfo::exists(venv))
-        return venv;
-    return QStringLiteral("python3");
-}
-
 // Directory holding the python harness scripts (this header's directory at
 // build time, exported by CMake as QSNMP_INTEROP_DIR).
 inline QString scriptDir() {
@@ -33,6 +25,18 @@ inline QString scriptDir() {
     if (!env.isEmpty())
         return QString::fromLocal8Bit(env);
     return QStringLiteral(QSNMP_INTEROP_DIR);
+}
+
+inline QString pythonExecutable() {
+    const QByteArray env = qgetenv("QSNMP_INTEROP_PYTHON");
+    if (!env.isEmpty())
+        return QString::fromLocal8Bit(env);
+    // The conventional venv next to the harness scripts and their
+    // requirements.txt (see the header comment for the two setup lines).
+    const QString venv = scriptDir() + QStringLiteral("/.venv/bin/python");
+    if (QFileInfo::exists(venv))
+        return venv;
+    return QStringLiteral("python3");
 }
 
 // Line-protocol wrapper around validate_ber.py: send a hex message, get

@@ -365,6 +365,15 @@ cmake --build build
 ctest --test-dir build
 ```
 
+The pysnmp interop suite skips (visibly) unless a python with
+pysnmp/pyasn1 is available; to run it locally:
+
+```sh
+python3 -m venv tests/interop/.venv
+tests/interop/.venv/bin/pip install -r tests/interop/requirements.txt
+ctest --test-dir build -L interop
+```
+
 ## License
 
 [MIT](LICENSE)

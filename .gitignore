@@ -1,5 +1,6 @@
 build*/
 .cache/
+.venv/
 __pycache__/
 compile_commands.json
 CMakeUserPresets.json
