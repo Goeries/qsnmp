@@ -48,7 +48,7 @@ target_link_libraries(qsnmp INTERFACE
     Qt6::Network
 )
 
-# --- SNMPv3 privacy (task #6): DES/AES via OpenSSL EVP --------------------
+# --- SNMPv3 privacy: DES/AES via OpenSSL EVP ------------------------------
 # AUTO (default): enabled when OpenSSL >= 3.0 is found, silently skipped
 #                 otherwise (qsnmp then supports noAuthNoPriv/authNoPriv only;
 #                 authentication needs no OpenSSL — it uses Qt crypto).

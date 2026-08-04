@@ -1,4 +1,4 @@
-// Interop: notifications in BOTH directions — task #7 matrix slice (c).
+// Interop: notifications in BOTH directions.
 //
 // Direction A (qsnmp -> pysnmp): QSnmpAgent::sendTrap / sendInform to a
 // live pysnmp notification receiver (notif_receiver.py). Covers NT-1/NT-2

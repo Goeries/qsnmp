@@ -1,4 +1,4 @@
-# RFC 3414 (USM) key-localization known-answer vectors — captured for task #6.
+# RFC 3414 (USM) key-localization known-answer vectors.
 #
 # Provenance: every CANONICAL value below was read directly out of
 # https://www.rfc-editor.org/rfc/rfc3414.txt (Appendix A.3 / A.5) on

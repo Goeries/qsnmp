@@ -20,8 +20,8 @@ qsnmp_add_test(test_session)
 qsnmp_add_test(test_v3flow)
 qsnmp_add_test(test_agent)
 
-# pysnmp/pyasn1 interop suite (label "interop") — owned by qa, task #7.
+# pysnmp/pyasn1 interop suite (label "interop").
 add_subdirectory(interop)
 
-# malformed-datagram corpus (label "robustness") — owned by qa, task #8.
+# malformed-datagram corpus (label "robustness").
 add_subdirectory(robustness)

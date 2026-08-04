@@ -1,5 +1,5 @@
-// Interop: SNMPv3/USM primitives (task #13 — the evidence half of #6's
-// acceptance bar) against a live pysnmp 7.1.27 v3 manager.
+// Interop: SNMPv3/USM primitives — the evidence half of the USM
+// acceptance bar — against a live pysnmp 7.1.27 v3 manager.
 //
 // A fake AUTHORITATIVE engine is assembled here from codec's pure primitives
 // only (V3Message, usm::verify/encodeSigned/encrypt/decrypt, the usmStats

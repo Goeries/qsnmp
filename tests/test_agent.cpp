@@ -701,7 +701,7 @@ private slots:
         QVERIFY(!ScriptedManager::exchangeRaw(f.agent, spliceVersion(*encoded, '\x00')).has_value());
     }
 
-    void dropsSmiViolatingOids() { // RB-6, task #14: RFC 3416 §4.1 ObjectName limits
+    void dropsSmiViolatingOids() { // RB-6: RFC 3416 §4.1 ObjectName limits
         Fixture f;
         // our encoder refuses such OIDs (the inverse guard, asserted below),
         // so build the attack datagrams at the wire layer
@@ -986,7 +986,7 @@ private slots:
         QCOMPARE(result.error().kind, QSnmpNotifyError::Kind::InvalidArgument);
     }
 
-    // ---- SNMPv3 serving (task #18) -------------------------------
+    // ---- SNMPv3 serving ------------------------------------------
     //
     // A scripted v3 manager built from the codec primitives drives the REAL
     // agent: discovery, time sync, signed/encrypted exchanges, and the

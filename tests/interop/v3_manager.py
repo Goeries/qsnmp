@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SNMPv3 manager driven by test_interop_v3.cpp (task #6 interop evidence).
+"""SNMPv3 manager driven by test_interop_v3.cpp (USM primitives evidence).
 
 Performs engine discovery + time sync + one authenticated (and optionally
 encrypted) GET against a qsnmp-built authoritative engine, then prints the

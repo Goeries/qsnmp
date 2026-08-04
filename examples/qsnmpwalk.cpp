@@ -73,7 +73,7 @@ int main(int argc, char ** argv) {
         parser.showHelp(1);
 
     const auto version = versionFromString(parser.value("version"));
-    if (!version || *version == Version::V3) { // v3 sessions arrive with task #12
+    if (!version || *version == Version::V3) { // v1/v2c only here; qsnmpget demonstrates v3
         std::fprintf(stderr, "qsnmpwalk: unsupported version '%s' (use 1 or 2c)\n",
                      qPrintable(parser.value("version")));
         return 1;

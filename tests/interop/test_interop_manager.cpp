@@ -1,5 +1,5 @@
 // Interop: qsnmp Manager (QSnmpSession) against a live pysnmp 7.1.27
-// CommandResponder agent (responder.py) — task #7 matrix slice (a):
+// CommandResponder agent (responder.py) — the manager→pysnmp matrix:
 // get/getnext/getbulk/set/walk over SNMPv1 and SNMPv2c on a loopback
 // ephemeral port.
 //

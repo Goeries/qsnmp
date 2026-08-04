@@ -1,7 +1,7 @@
 # SNMPv3/USM messages PRODUCED BY pysnmp 7.1.x (rfc3414 SnmpUSMSecurityModel.
 # generate_request_message + pysnmpcrypto), captured 2026-06-10 for qsnmp
 # cross-validation: qsnmp must verify the HMAC and decrypt the payload of
-# every message below. Generator: /tmp/qsnmp-v3-gen.py (session scratch);
+# every message below. The captured vectors are the contract;
 # regeneration needs pysnmp>=7.1 with pysnmpcrypto.
 #
 # Common parameters:

@@ -1,5 +1,5 @@
 // Interop: qsnmp Agent (QSnmpAgent) driven by a live pysnmp manager
-// (manager.py) — task #7 matrix slice (b): get/getnext/getbulk/set/walk
+// (manager.py) — the pysnmp→agent matrix: get/getnext/getbulk/set/walk
 // over SNMPv1 and SNMPv2c against the in-process agent on an ephemeral
 // loopback port.
 //
@@ -140,7 +140,7 @@ private slots:
             WH{Value::Type::Integer, {}, [](const Value &) { return true; }, [] { return false; }});
         // .6.0 reader that throws -> genErr [V2-GET-4]
         mib.insert(carc(".6.0"), QSnmpMibRegistry::SyncReader([]() -> Value { throw std::runtime_error("boom"); }));
-        // .7.0 commits with NO undo fn — the task #17 misreport probe
+        // .7.0 commits with NO undo fn — the undoFailed-misreport probe
         mib.insert(
             carc(".7.0"), [] { return Value::integer(0); },
             WH{Value::Type::Integer, {}, [](const Value &) { return true; }, {}});

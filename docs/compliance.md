@@ -1,6 +1,7 @@
 # qsnmp RFC compliance checklist
 
-Normative reference for implementation and the QA gate for tasks #7/#8.
+Normative reference for implementation and the QA gate for the interop
+and robustness suites.
 Each row carries a stable ID — cite it in commits, reviews, and deviation
 reports. Status legend:
 
@@ -14,18 +15,16 @@ reports. Status legend:
 Scope: SNMPv1 (RFC 1157), SNMPv2c protocol operations (RFC 3416),
 transport mappings (RFC 3417), v1/v2c coexistence (RFC 3584), and
 SNMPv3/USM (RFC 3412/3414/3826/7860, §12–13 — written before the
-implementation per team process).
+implementation, spec-first).
 
-Source texts cached at `/tmp/qsnmp-research/rfcs/` (fetch from
-rfc-editor.org if wiped).
+Source texts: rfc-editor.org.
 
 ---
 
 ## 0. Ratified interpretations and documented deviations
 
-Where an RFC is ambiguous or self-defeating, the team ratifies one
-behavior here. Implementations follow these rows; interop tests assert
-them.
+Where an RFC is ambiguous or self-defeating, one behavior is ratified
+here. Implementations follow these rows; interop tests assert them.
 
 ### 0a. Ratified interpretations
 
@@ -34,33 +33,33 @@ them.
 | RAT-1 | GET-miss classification: respond **noSuchInstance** if the request OID is a strict prefix of a registered instance (e.g. `sysDescr` asked without `.0`) OR a registered instance is a strict prefix of the request (e.g. `sysDescr.0.5`); **noSuchObject** otherwise | RFC 3416 §4.2.1(2)/(3) is phrased over "potential variable prefixes", unknowable to an instance-only registry | ✔ VERIFIED qsnmp-agent-side: test_interop_agent getMissClassification (all four shapes, asserted through a live pysnmp manager). Matches net-snmp's observable "No Such Instance" behavior. **pysnmp 7.1.27 disagrees AND is itself non-compliant here** (wire-verified: noAccess(6)/genErr(5) — Appendix A.2) |
 | RAT-2 | GetBulk responses NEVER carry tooBig: bindings are trimmed to fit maxMessageSize, possibly to zero, with noError. tooBig exists only for Get/GetNext/Set responses, which carry EMPTY variable-bindings with the request-id echoed and error-index 0 | RFC 3416 §4.2.3(1) (bulk trim rule); §4.2.1 (tooBig re-format rule) | See V2-BULK-4, V2-GET-6 |
 | RAT-3 | v1 agent semantics: readOnly(4) is NEVER generated; v1 error responses echo the original varbind list unchanged; Counter64 is invisible to v1 (skip on GetNext, noSuchName on Get, silent drop of v1 packets carrying Counter64 values, snmpInASNParseErrs) | RFC 1157 §4.1.1 (readOnly absent from §4.1.x procedures); RFC 3584 §4.2.2.1/§4.2.2.2 | See CX-2..CX-8, RB-7 |
-| RAT-4 | An exception marker (noSuchObject/noSuchInstance/endOfMibView) as a varbind VALUE in a Get-class REQUEST is answered normally — request value fields are ignored (RFC 3416 §4.2) and the marker is grammar-valid in the VarBind CHOICE; in a Set-class request on a writable object it draws wrongType(7), never a drop | RFC 3416 §4.2, §4.2.1, §4.2.5(3) | Ratified by team-lead 2026-06-10. Evidence: corpus rb12_exception_in_request (answered) + rb12_exception_in_set (wrongType(7)) |
+| RAT-4 | An exception marker (noSuchObject/noSuchInstance/endOfMibView) as a varbind VALUE in a Get-class REQUEST is answered normally — request value fields are ignored (RFC 3416 §4.2) and the marker is grammar-valid in the VarBind CHOICE; in a Set-class request on a writable object it draws wrongType(7), never a drop | RFC 3416 §4.2, §4.2.1, §4.2.5(3) | Ratified 2026-06-10. Evidence: corpus rb12_exception_in_request (answered) + rb12_exception_in_set (wrongType(7)) |
 
 ### 0b. Documented deviations
 
 | ID | Deviation | RFC text deviated from | Justification | Interop evidence |
 |----|-----------|------------------------|---------------|------------------|
-| DEV-1 | v1 tooBig responses use EMPTY variable-bindings (error-index 0) | RFC 1157 §4.1.2(3): "GetResponse-PDU of identical form" implies echoed varbinds | The echoed-list form is self-defeating — that response is frequently itself too big, which is exactly why RFC 3416 §4.2.1 changed to the empty-bindings re-format; RFC 3584 §4.4 maps tooBig across versions without comment. Ratified by team-lead | pysnmp v1 manager tolerance: to be recorded when the interop matrix runs (managers key on error-status, not bindings of error responses) |
-| DEV-2 | RFC 3417 §8 receive policy: see the table below — qsnmp is liberal on receive, strict on emit | RFC 3417 §8 read as binding the ENCODER | CLOSED PERMANENTLY (A: liberal) under the policy freeze: any change requires a tracker task with one owner and qa countersignature — no chat rulings | regression locks listed per row below |
+| DEV-1 | v1 tooBig responses use EMPTY variable-bindings (error-index 0) | RFC 1157 §4.1.2(3): "GetResponse-PDU of identical form" implies echoed varbinds | The echoed-list form is self-defeating — that response is frequently itself too big, which is exactly why RFC 3416 §4.2.1 changed to the empty-bindings re-format; RFC 3584 §4.4 maps tooBig across versions without comment. Ratified | pysnmp v1 manager tolerance: to be recorded when the interop matrix runs (managers key on error-status, not bindings of error responses) |
+| DEV-2 | RFC 3417 §8 receive policy: see the table below — qsnmp is liberal on receive, strict on emit | RFC 3417 §8 read as binding the ENCODER | CLOSED PERMANENTLY (A: liberal) under the policy freeze: any change requires a tracked decision with a single owner and an independent countersignature — no informal rulings | regression locks listed per row below |
 
 **DEV-2 receive-policy table** (ruling A — LIBERAL, final):
 
 | # | Form | On receive | On emit | Regression locks |
 |---|------|-----------|---------|------------------|
-| 1 | Indefinite lengths (outer message, nested PDU, nested USM document, decrypted ScopedPDU) | ACCEPTED, depth-bounded (maxDepth 16) | never emitted — asn1 encoder produces definite minimal lengths exclusively | codec: `acceptsIndefiniteLengthOnReceive` / `...V3OnReceive` (decode equals definite twin, re-encode canonical, test_message + test_v3); qa: corpus `rb5_indefinite_length` |
-| 2 | Constructed-form strings; non-minimal long-form lengths (§8(1) explicitly permits the latter) | ACCEPTED (asn1 reassembles safely) | never emitted | qa: corpus `rb5_constructed_string`, `rb5_nonminimal_length` (must-answer) |
+| 1 | Indefinite lengths (outer message, nested PDU, nested USM document, decrypted ScopedPDU) | ACCEPTED, depth-bounded (maxDepth 16) | never emitted — asn1 encoder produces definite minimal lengths exclusively | decode: `acceptsIndefiniteLengthOnReceive` / `...V3OnReceive` (decode equals definite twin, re-encode canonical, test_message + test_v3); corpus: `rb5_indefinite_length` |
+| 2 | Constructed-form strings; non-minimal long-form lengths (§8(1) explicitly permits the latter) | ACCEPTED (asn1 reassembles safely) | never emitted | corpus: `rb5_constructed_string`, `rb5_nonminimal_length` (must-answer) |
 | 3 | `wire::` layer | fully permissive by design — the adversarial/corpus path | n/a | corpus generators rely on it |
 | 4 | Encode side | n/a | always strict §8 (definite, minimal, primitive forms) | codec canonical re-encode assertions + test_interop_codec byte-identical cross-stack |
 
 Ruling history (recorded honestly per policy): accept (DEV-2 liberal) →
-reverse (strict, #15 upheld) → STOP/FINAL (liberal) → codec's strict
+reverse (strict, briefly upheld) → STOP/FINAL (liberal) → a strict
 implementation raced the stop, then was REVERTED to liberal with pinning
 tests → a stale keep-strict instruction was COUNTERMANDED → (A) LIBERAL
 confirmed and frozen, 2026-06-10. Root cause of the oscillation: rulings
-issued against stale tree state; fix: tree-state-first verification (qa)
+issued against stale tree state; fix: tree-state-first verification
 + the freeze rule + FINAL markers.
 
-### 0c. Codec-layer decode/validate policy (documented, codec)
+### 0c. Codec-layer decode/validate policy (documented)
 
 `decode()` = strict BER + lenient SNMP semantics; `validate()` flags
 semantic violations; `encode()` refuses them. Hard DECODE errors are the
@@ -71,7 +70,7 @@ authFlag (RFC 3412 §7.2), version outside {0,1} for Message / ≠3 for
 V3Message. Range enforcement on validate: error-status 0..5 (v1) /
 0..18 (v2c), error-index 0..#varbinds, msgMaxSize 484..2^31−1 (carried
 verbatim; negotiation is flow-layer), engineBoots/Time carried verbatim
-(timeliness is #12's). DES decrypt tolerates 0..8 trailing pad octets
+(timeliness is the flow layer's). DES decrypt tolerates 0..8 trailing pad octets
 (pysnmp pads a full block when aligned — legal per RFC 3414 §8.1.1.2).
 
 ---
@@ -88,7 +87,7 @@ verbatim; negotiation is flow-layer), engineBoots/Time carried verbatim
 | WF-6 | Application types: IpAddress [APP 0] OCTET STRING (SIZE(4)); Counter32 [APP 1]; Unsigned32/Gauge32 [APP 2]; TimeTicks [APP 3]; Opaque [APP 4]; Counter64 [APP 6] | 3416 §3 | ✔ | cross-validated, all types incl. Counter64 max (test_interop_codec) + live agent round-trip (test_interop_manager getAllTypes) |
 | WF-7 | Value ranges enforced on decode: Counter32/Gauge32/Unsigned32/TimeTicks 0..2^32-1; Counter64 0..2^64-1; integer-value −2^31..2^31−1 | 3416 §3 | ✔ | corpus rb6_counter32_overwide dropped; codec range KATs (test_wire); out-of-range = parse error, never silent truncation |
 | WF-8 | OCTET STRING values in ObjectSyntax limited to 65535 octets | 3416 §3 (SimpleSyntax) | ✔ | corpus rb6_octets_70000 silently dropped by the agent |
-| WF-9 | OBJECT IDENTIFIER values: max 128 sub-identifiers, each ≤ 2^32−1 | 3416 §4.1 | ✔ | task #14: receive side verified by corpus re-run (rb6 cases silently dropped + stats); encode side via Message::validate (Oid::withinSmiLimits) per agent's fix — unit coverage in test_agent/test_message |
+| WF-9 | OBJECT IDENTIFIER values: max 128 sub-identifiers, each ≤ 2^32−1 | 3416 §4.1 | ✔ | receive side verified by corpus re-run (rb6 cases silently dropped + stats); encode side via Message::validate (Oid::withinSmiLimits) — unit coverage in test_agent/test_message |
 | WF-10 | error-status enum: noError(0) .. inconsistentName(18) per RFC 3416; v1 uses only 0–5 | 3416 §3; 1157 §4.1.1 | ✔ | validate() enforces 0..5 (v1) / 0..18 (v2c) (§0c); statuses exercised across the interop matrix; RAT-3: readOnly(4) never observed from the qsnmp agent (accepted on decode for legacy peers) |
 | WF-11 | Counter64 MUST NOT appear anywhere in an SNMPv1 message; a received v1 message containing one is ill-formed | 3584 §4.2.2.1 | ✔ | = CX-2/CX-5/RB-7, all verified (corpus + both interop directions) |
 | WF-12 | Report-PDU [8]: decode without error; semantics undefined for v1/v2c — never originate one | 3416 §3 | ✔ | Report decodes (test_interop_codec v2c-report; consumed throughout v3 flow); never originated on v1/v2c paths (no Report observed across matrix + corpus) |
@@ -112,11 +111,11 @@ verbatim; negotiation is flow-layer), engineBoots/Time carried verbatim
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
 | CC-1 | Response request-id echoes the request's request-id exactly | 3416 §4.1 | ✔ | manager re-verifies the echo post-decode and rejects mismatches as Kind::Mismatch (session.hpp [CC-1] + test_session); exercised by every interop exchange; v3 adds msgID-layer correlation (V3-MSG-6) |
-| CC-2 | Manager correlates responses to outstanding requests by request-id (multiple in flight) | 3416 §4.1 | ✔ | test_transport correlation tests incl. concurrent out-of-order responses; suite verified green by qa 2026-06-10 |
+| CC-2 | Manager correlates responses to outstanding requests by request-id (multiple in flight) | 3416 §4.1 | ✔ | test_transport correlation tests incl. concurrent out-of-order responses; suite independently re-verified 2026-06-10 |
 | CC-3 | Retransmission MAY reuse request-id; RECOMMENDED to use a fresh request-id per retransmission (RTT measurement) | 3416 §4.1 | ✔ | documented choice: qsnmp REUSES the id (sendRequest doc comment + docs/design-transport.md) — compliant per §4.1, trades per-attempt RTT for late-response tolerance |
-| CC-4 | error-index identifies the failing var-bind, 1-based; 0 when error-status is 0 or tooBig | 3416 §4.1, §4.2.x | ✔ | manager side: QSnmpError::errorIndex()/errorOid() resolution asserted vs live pysnmp (test_interop_manager setReadOnly, counter64V1NoSuchName); agent side pending task #5 |
+| CC-4 | error-index identifies the failing var-bind, 1-based; 0 when error-status is 0 or tooBig | 3416 §4.1, §4.2.x | ✔ | manager side: QSnmpError::errorIndex()/errorOid() resolution asserted vs live pysnmp (test_interop_manager setReadOnly, counter64V1NoSuchName); agent side exercised via the error-status rows (e.g. RB-12 wrongType error-index 1, V2-SET-6 undoFailed index 0) |
 | CC-5 | Support as many var-binds as fit the max message size, capped at max-bindings (2147483647) | 3416 §4.2 | ✔ | practical bound is maxMessageSize (tooBig/trim rows); the 2147483647 max-bindings cap is structurally unreachable below the datagram size limit — multi-varbind requests exercised throughout (7-varbind gets, multi-binding sets) |
-| CC-6 | Manager must accept and surface noSuchName/badValue/readOnly error-status (v1 legacy codes) even on v2c sessions (proxy compatibility) | 3416 §4.2.4 | ✔ | session layer surfaces all statuses unchanged (test_session scripted-agent cases; suite qa-verified); noSuchName exercised live in test_interop_manager |
+| CC-6 | Manager must accept and surface noSuchName/badValue/readOnly error-status (v1 legacy codes) even on v2c sessions (proxy compatibility) | 3416 §4.2.4 | ✔ | session layer surfaces all statuses unchanged (test_session scripted-agent cases, independently verified); noSuchName exercised live in test_interop_manager |
 | CC-7 | When error-status ≠ 0, value fields in the response var-bind list are ignored by the receiver | 3416 §4.2.4 | ✔ | error responses surface only the typed error, never varbinds (session.hpp [CC-7] + test_session agentErrorMapsToTypedError) |
 
 ## 4. Agent: GetRequest processing
@@ -146,7 +145,7 @@ verbatim; negotiation is flow-layer), engineBoots/Time carried verbatim
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
-| V2-NEXT-1 | Each var-bind → first lexicographic successor's name+value | 3416 §4.2.2 (1) | ✔ | test_interop_agent getNext + walks (scalar traversal); table column-wrap semantics pending a table-bearing MIB (task #8) |
+| V2-NEXT-1 | Each var-bind → first lexicographic successor's name+value | 3416 §4.2.2 (1) | ✔ | test_interop_agent getNext + walks (scalar traversal); table column-wrap semantics pending a table-bearing MIB fixture |
 | V2-NEXT-2 | No successor → endOfMibView exception, name echoed from request | 3416 §4.2.2 (2) | ✔ | test_interop_agent getBulkEndOfMib + walk termination (both walk modes terminate at subtree end) |
 | V2-NEXT-3 | Other failure → genErr + index; success → noError/0 | 3416 §4.2.2 | ✔ | genErr path shared with V2-GET-4 (engine-level); success rows throughout matrix |
 | V2-NEXT-4 | tooBig fallback identical to V2-GET-6 | 3416 §4.2.2 | ✔ | same tooBig re-format code path as V2-GET-6 (test_agent; source-reviewed shared implementation) |
@@ -179,7 +178,7 @@ verbatim; negotiation is flow-layer), engineBoots/Time carried verbatim
 | V2-SET-3 | All validations pass → commit phase; assignments are as-if-simultaneous | 3416 §4.2.5 | ✔ | test_interop_agent setAndGet (multi-varbind SET + read-back, v1+v2c) |
 | V2-SET-4 | Same variable named twice with different values → assignment implementation-specific (must not crash) | 3416 §4.2.5 | ✔ | corpus rb12_duplicate_varbind_set: same OID twice with different values — answered without crash, assignment implementation-specific as permitted |
 | V2-SET-5 | Commit failure → undo all other assignments, commitFailed + index | 3416 §4.2.5 | ✔ | test_interop_agent setCommitFailed + setCommitFailedUndoesEarlierBinding (rollback of the earlier committed binding verified by read-back) |
-| V2-SET-6 | Undo impossible → undoFailed, error-index 0 | 3416 §4.2.5 | ✔ | BOTH shapes live: undo fn returns false (setUndoFailed) and undo fn absent (setMissingUndoReportsUndoFailed) → undoFailed(15)/index 0; reverse-order rollback in engine code reviewed by qa |
+| V2-SET-6 | Undo impossible → undoFailed, error-index 0 | 3416 §4.2.5 | ✔ | BOTH shapes live: undo fn returns false (setUndoFailed) and undo fn absent (setMissingUndoReportsUndoFailed) → undoFailed(15)/index 0; reverse-order rollback verified by code review |
 | V2-SET-7 | Success → noError/0; SET responses never carry exception values | 3416 §4.2.5; 3584 §4.2.2.2 | ✔ | every successful SET in the matrix returns noError/0 with echoed values; no exception marker ever observed in a SET response |
 
 ### 7b. SNMPv1 — RFC 1157 §4.1.5
@@ -218,7 +217,7 @@ verbatim; negotiation is flow-layer), engineBoots/Time carried verbatim
 | CX-10 | v2→v1 notification translation: enterprise/agent-addr/generic-trap/specific-trap/time-stamp derivation rules; Counter64 in var-binds ⇒ cannot translate, do not send via v1 | 3584 §3.2 | ✔ | agentSendsV1TranslatedTrap: §3.2(qsnmp)→wire→§3.1(pysnmp) round-trip reconstructs the original trap OID losslessly; Counter64 → InvalidArgument, nothing sent (agentV1TrapWithCounter64Rejected) |
 | CX-11 | v1 error codes not used in v2c responses (except proxy); v2c exceptions never in v1 responses | 3584 §4.2.2 | ✔ | observed across the full matrix: v1 responses carry only statuses 0–5 and never exception markers; v2c responses use v2c statuses (wrongType/notWritable/...) |
 
-## 10. Robustness — malformed datagram behavior (task #8 corpus)
+## 10. Robustness — malformed datagram behavior (the corpus)
 
 Normative anchors: RFC 1157 §4.1 receive steps 1–4; RFC 3416 §4.2 ("all
 components ... must have valid ASN.1 syntax and encoding"); RFC 3584
@@ -232,13 +231,13 @@ allocate unboundedly, or send a response to an undecodable message.**
 | RB-3 | Unknown community → discard, optionally authenticationFailure trap, never an error response (snmpInBadCommunityNames) | 1157 §4.1 step 3 | ✔ | qsnmp agent: test_interop_agent wrongCommunityDropped (manager times out, stats().authenticationFailures increments, NT-6 hook fires, no response sent); pysnmp same (selftest) |
 | RB-4 | PDU layer parse failure after Message parse OK → silent discard | 1157 §4.1 step 4 | ✔ | corpus rb4_*: unknown PDU tag, primitive data field, missing fields, bad varbind list — all dropped |
 | RB-5 | Huge/absurd BER lengths (e.g. 0x84 FF FF FF FF), nesting depth bombs → bounded-memory rejection; GetBulk max-repetitions bombs → bounded response | 3417 §3.1 | ✔ | 4 GiB length claim, 10000-header bomb, 2000-deep nesting: rejected, no crash/overflow. Indefinite length: ANSWERED — ruled correct (DEV-2, liberal receive). max-repetitions=2^31−1: one bounded datagram-sized response (size-capped production per design-agent.md), corpus rb5_bulk_maxrep_2_31 |
-| RB-6 | Oversized OIDs (>128 subids, subid > 2^32−1), oversized OCTET STRING (>65535 in ObjectSyntax) → parse error path, no crash | 3416 §3, §4.1 | ✔ | FIXED by task #14 and re-verified by corpus run 2026-06-10: both oversized-OID cases now silently dropped with stats; oversized OCTET STRING + overwide Counter32 dropped since first run |
+| RB-6 | Oversized OIDs (>128 subids, subid > 2^32−1), oversized OCTET STRING (>65535 in ObjectSyntax) → parse error path, no crash | 3416 §3, §4.1 | ✔ | FIXED by the ObjectName-limits enforcement and re-verified by corpus run 2026-06-10: both oversized-OID cases now silently dropped with stats; oversized OCTET STRING + overwide Counter32 dropped since first run |
 | RB-7 | v1 message containing Counter64 anywhere → discard, no response | 3584 §4.2.2.1 | ✔ | corpus rb7: v1 SET carrying Counter64 silently dropped — CX-5 agent-side verified |
 | RB-8 | PDU type invalid for message version (GetBulk/Inform/v2-Trap/Report in v1 message; v1 Trap [4] in v2c message) → discard or report per processing model; never process as valid | 3584 §4.1, §5.2.1 | ✔ | corpus rb8_*: all five cross-version cases dropped |
-| RB-9 | Manager: Response with unknown request-id → discard silently, no callback fired | 3416 §4.1 | ✔ | transport layer: `stats().droppedUnmatched` asserted in test_transport (qa-verified); corpus rb9_unsolicited_response re-checks end-to-end |
-| RB-10 | Manager: Response from unexpected source address/port → discard (anti-spoofing; correlate on (request-id, peer)) | 1157 §4.1 step 4 | ✔ | `stats().droppedWrongSource` asserted in test_transport (reply from different socket discarded); qa-verified |
-| RB-11 | Manager: duplicate Response to one request → second copy ignored | 3416 §4.1 | ✔ | late/duplicate counted as droppedUnmatched, asserted in test_transport; qa-verified |
-| RB-12 | Manager: malformed Response (bad types in var-binds, error-index out of range) surfaces as decode error, not UB. Agent: exception marker as a Get-class request value → answer normally (value ignored, §4.2.1, team ruling); as a Set-class value on a writable object → wrongType(7) response | 3416 §4.2, §4.2.1, §4.2.5(3) | ✔ | manager: malformedResponseIsCleanDecodeError (test_session — typed Decode error to the right pending request, no hang). Agent: corpus rb12_exception_in_request (answered) + rb12_exception_in_set (wrongType(7), error-index 1) — the latter also reached via correct §4.2.5 ordering (noAccess fired first until the write view was granted) |
+| RB-9 | Manager: Response with unknown request-id → discard silently, no callback fired | 3416 §4.1 | ✔ | transport layer: `stats().droppedUnmatched` asserted in test_transport (independently verified); corpus rb9_unsolicited_response re-checks end-to-end |
+| RB-10 | Manager: Response from unexpected source address/port → discard (anti-spoofing; correlate on (request-id, peer)) | 1157 §4.1 step 4 | ✔ | `stats().droppedWrongSource` asserted in test_transport (reply from different socket discarded); independently verified |
+| RB-11 | Manager: duplicate Response to one request → second copy ignored | 3416 §4.1 | ✔ | late/duplicate counted as droppedUnmatched, asserted in test_transport; independently verified |
+| RB-12 | Manager: malformed Response (bad types in var-binds, error-index out of range) surfaces as decode error, not UB. Agent: exception marker as a Get-class request value → answer normally (value ignored, §4.2.1, RAT-4); as a Set-class value on a writable object → wrongType(7) response | 3416 §4.2, §4.2.1, §4.2.5(3) | ✔ | manager: malformedResponseIsCleanDecodeError (test_session — typed Decode error to the right pending request, no hang). Agent: corpus rb12_exception_in_request (answered) + rb12_exception_in_set (wrongType(7), error-index 1) — the latter also reached via correct §4.2.5 ordering (noAccess fired first until the write view was granted) |
 | RB-13 | Empty datagram, 1-byte datagram, datagram larger than 64 KiB reassembled UDP max → graceful rejection | 3417 §3.2 | ✔ | corpus rb13_*: empty, 1-byte, and 65507-byte datagrams all handled; the 65507 case also discharges the TM-3 large-receive proof |
 | RB-14 | Trailing garbage after a well-formed Message in the same datagram → policy: reject (strict) — one message per datagram | 3417 §3.1 | ✔ | corpus rb14_*: trailing garbage and two-concatenated-messages both rejected — strict policy confirmed in behavior (net-snmp ignores trailing; pysnmp and qsnmp reject) |
 
@@ -250,11 +249,11 @@ implement SNMP-GROUP conformance later: snmpInASNParseErrs,
 snmpInBadVersions, snmpInBadCommunityNames, snmpInBadCommunityUses,
 snmpSilentDrops, snmpInTooBig, snmpProxyDrops.
 
-Transport layer already provides (qa-verified in test_transport):
+Transport layer already provides (verified in test_transport):
 `QSnmpTransport::stats()` {sent, retransmissions, sendFailures, matched,
 droppedUnmatched, droppedWrongSource, droppedFiltered — the last counts
 community-mismatched responses discarded WITHOUT consuming the pending
-request, task #11 final design}, `pendingCount()`, and listener
+request}, `pendingCount()`, and listener
 `setBufferLimit()`/`droppedDatagrams()` (drop-oldest — the
 snmpSilentDrops analogue). Agent layer provides `QSnmpAgent::stats()`
 {received, responded, silentDrops, authenticationFailures,
@@ -266,45 +265,45 @@ SNMP-group adapter over these counters can be application-level.
 
 ## 12. SNMPv3 message processing — RFC 3412 §6–7
 
-Written before task #12 implementation per team process; primitive-level
-rows carry evidence from codec's #6 (test_v3, test_interop_v3); flow-layer
-rows (marked "#12") are the acceptance bar for the session/agent
-integration. Design decisions in docs/design-v3-usm.md.
+Written before the flow-layer implementation, spec-first; primitive-level
+rows carry evidence from the USM primitives (test_v3, test_interop_v3);
+flow-layer rows (marked "flow layer") are the acceptance bar for the
+session/agent integration. Design decisions in docs/design-v3-usm.md.
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
 | V3-MSG-1 | SNMPv3Message = SEQUENCE { msgVersion INTEGER (3), msgGlobalData HeaderData, msgSecurityParameters OCTET STRING, msgData ScopedPduData } | 3412 §6 | ✔ | wire::v3_message; cross-validated vs pysnmp vectors (tests/data/v3_pysnmp_vectors.txt) |
-| V3-MSG-2 | HeaderData: msgID INTEGER (0..2147483647); msgMaxSize INTEGER (484..2147483647); msgFlags OCTET STRING (SIZE(1)); msgSecurityModel INTEGER (1..2147483647), 3 = USM | 3412 §6.2–6.5 | ✔ | ranges enforced in validate() (test_v3); USM-only dispatch — other models → unknownSecurityModels counter (#12) |
+| V3-MSG-2 | HeaderData: msgID INTEGER (0..2147483647); msgMaxSize INTEGER (484..2147483647); msgFlags OCTET STRING (SIZE(1)); msgSecurityModel INTEGER (1..2147483647), 3 = USM | 3412 §6.2–6.5 | ✔ | ranges enforced in validate() (test_v3); USM-only dispatch — other models → unknownSecurityModels counter (flow layer) |
 | V3-MSG-3 | msgFlags: bit0 authFlag, bit1 privFlag, bit2 reportableFlag; **privFlag set with authFlag clear is invalid** → discard, increment snmpInvalidMsgs (a Report MAY be sent) | 3412 §7.2 | ✔ | hard DECODE error in V3Message::decode (§7.2 reads as a discard) — credited to the decode layer, not validate() (codec clarification); test_v3 |
-| V3-MSG-4 | reportableFlag: set on requests (Get/GetNext/GetBulk/Set/Inform), clear on Response/Trap/Report; receiver sends Report-PDUs only when reportableFlag was set (or when it cannot even be determined — engineID/decrypt-stage Reports) | 3412 §6.4, §7.2 | ✔ | test_v3flow signed round trips + Report paths (#12) |
+| V3-MSG-4 | reportableFlag: set on requests (Get/GetNext/GetBulk/Set/Inform), clear on Response/Trap/Report; receiver sends Report-PDUs only when reportableFlag was set (or when it cannot even be determined — engineID/decrypt-stage Reports) | 3412 §6.4, §7.2 | ✔ | test_v3flow signed round trips + Report paths (flow layer) |
 | V3-MSG-5 | ScopedPDU = SEQUENCE { contextEngineID OCTET STRING, contextName OCTET STRING, data PDUs }; ScopedPduData ::= CHOICE { plaintext ScopedPDU, encryptedPDU OCTET STRING } | 3412 §6.8 | ✔ | wire::scoped_pdu / scoped_pdu_data (tag-distinct CHOICE) |
-| V3-MSG-6 | msgID used for v3-layer correlation (request-id may be encrypted); msgID values unique while outstanding | 3412 §6.2 | ✔ | peekMsgId primitive (#6) + v3 ResponseFilter correlation incl. forged-unauthenticated-response drop counted in droppedFiltered (test_v3flow) |
+| V3-MSG-6 | msgID used for v3-layer correlation (request-id may be encrypted); msgID values unique while outstanding | 3412 §6.2 | ✔ | peekMsgId primitive + v3 ResponseFilter correlation incl. forged-unauthenticated-response drop counted in droppedFiltered (test_v3flow) |
 | V3-MSG-7 | msgMaxSize: sender never produces a message larger than min(local max, peer's stated msgMaxSize) | 3412 §6.3; 3416 §2.3 | ✔ | negotiation + typed oversize rejection (test_v3flow msgMaxSize cases) |
 | V3-MSG-8 | Report-PDU flow: error indications from the security model map to Report-PDUs carrying the relevant counter varbind; manager surfaces them as typed errors and (for usmStatsUnknownEngineIDs / NotInTimeWindows) retries after resynchronization | 3412 §7.2; 3414 §4 | ✔ | test_v3flow: NotInTimeWindows resync-once after engine reboot; UnknownUserNames → Kind::Security with usm::UsmStat. SECURITY rules (design-session.md): unauthenticated discovery-Report clock is never adopted (poisoning vector); only the three identity-level Reports pass the filter unauthenticated; resync/rediscover at most once per request before surfacing |
-| V3-MSG-9 | v3 messages use the same one-datagram/BER/definite-length transport rules as v1/v2c (DEV-2 liberal-receive applies on decode) | 3417 §3, §8 | ✔ | shared wire substrate; corpus extension to v3 envelopes planned in #8 once #12 lands |
+| V3-MSG-9 | v3 messages use the same one-datagram/BER/definite-length transport rules as v1/v2c (DEV-2 liberal-receive applies on decode) | 3417 §3, §8 | ✔ | shared wire substrate; corpus extension to v3 envelopes remains planned |
 
 ## 13. SNMPv3 User-based Security Model — RFC 3414 (+ 3826, 7860)
 
 | ID | Requirement | Cite | Status | Notes |
 |----|-------------|------|--------|-------|
 | USM-1 | UsmSecurityParameters = SEQUENCE { msgAuthoritativeEngineID OCTET STRING (5..32), engineBoots INTEGER (0..2147483647), engineTime INTEGER (0..2147483647), msgUserName OCTET STRING (0..32), msgAuthenticationParameters, msgPrivacyParameters } — itself a complete BER document inside the outer OCTET STRING | 3414 §2.4 | ✔ | wire::usm_security_parameters (test_v3); NOTE: RFC 3414 A.4's sample encoding is internally inconsistent — layout reference only, never a byte KAT (Appendix A.5) |
-| USM-2 | Receive processing order and error mapping (§3.2): (1) parse security params → snmpInASNParseErrs; (2) unknown engineID → usmStatsUnknownEngineIDs Report; (3) unknown user → usmStatsUnknownUserNames; (4) unsupported/mismatched security level → usmStatsUnsupportedSecLevels; (5) MAC verify fails → usmStatsWrongDigests; (6) not in time window → usmStatsNotInTimeWindows (Report sent AUTHENTICATED); (7) decrypt fails → usmStatsDecryptionErrors | 3414 §3.2 | ✔ | primitive negatives complete after qa review request (test_v3): step-1 malformed-USM-params parse error, step-5 tamper sweep, step-7 DES ciphertext not ×8 + privParams ≠ 8 octets (both protocols); state-dependent stages (2)(3)(6) verified at every layer: flow (test_v3flow UnknownUserNames + NotInTimeWindows), manager-product (test_interop_usm unknownUser/wrongAuth/securityLevel rows vs pysnmp agent), and AUTHORITATIVE-agent-product (TestInteropV3Agent: full §3.2 ladder serving a live pysnmp v3 manager — zero-boots unauthenticated identity Reports, signed time-window Reports, wrongKeyNeverAccepted, unknownUserOnlyGetsReport, agentStillServes) |
+| USM-2 | Receive processing order and error mapping (§3.2): (1) parse security params → snmpInASNParseErrs; (2) unknown engineID → usmStatsUnknownEngineIDs Report; (3) unknown user → usmStatsUnknownUserNames; (4) unsupported/mismatched security level → usmStatsUnsupportedSecLevels; (5) MAC verify fails → usmStatsWrongDigests; (6) not in time window → usmStatsNotInTimeWindows (Report sent AUTHENTICATED); (7) decrypt fails → usmStatsDecryptionErrors | 3414 §3.2 | ✔ | primitive negatives completed after independent review (test_v3): step-1 malformed-USM-params parse error, step-5 tamper sweep, step-7 DES ciphertext not ×8 + privParams ≠ 8 octets (both protocols); state-dependent stages (2)(3)(6) verified at every layer: flow (test_v3flow UnknownUserNames + NotInTimeWindows), manager-product (test_interop_usm unknownUser/wrongAuth/securityLevel rows vs pysnmp agent), and AUTHORITATIVE-agent-product (TestInteropV3Agent: full §3.2 ladder serving a live pysnmp v3 manager — zero-boots unauthenticated identity Reports, signed time-window Reports, wrongKeyNeverAccepted, unknownUserOnlyGetsReport, agentStillServes) |
 | USM-3 | Key derivation: password → Ku via 1 MiB repeated-password digest (A.2); localization Kul = H(Ku ‖ engineID ‖ Ku) | 3414 §2.6, A.2 | ✔ | RFC A.3.1/A.3.2 canonical KATs pass (tests/data/rfc3414_usm_kats.txt, triple-verified); SHA-2 family per RFC 7860 §4.1 — CAVEAT: no RFC publishes canonical SHA-2 vectors; ours are cross-derived (pysnmp + spec-derived agree), marked DERIVED in the KAT file |
 | USM-4 | HMAC truncation: MD5-96/SHA-96 = 12 octets (RFC 3414 §6/§7); SHA-224→16, SHA-256→24, SHA-384→32, SHA-512→48 (RFC 7860) ; MAC computed over whole message with msgAuthenticationParameters zero-filled; constant-time compare on verify | 3414 §6.3, §7.3; 7860 §4.2 | ✔ | test_v3 sign/verify round-trips + per-byte tamper sweep + pysnmp cross-acceptance (test_interop_v3: MD5, SHA1; vectors incl. SHA512) |
-| USM-5 | Timeliness (authoritative): reject when boots = 2^31−1, or boots mismatch, or |time delta| > 150 s → notInTimeWindows; non-authoritative: advance-only updates of cached boots/time, reject regressions | 3414 §2.2.3, §3.2(7) | ✔ | primitives: test_v3 stale-time/boots-regression; flow: test_v3flow discovery+caching, resync-once after reboot, QSnmpEngineIdentity persistence/boots/refusal semantics (#12) |
+| USM-5 | Timeliness (authoritative): reject when boots = 2^31−1, or boots mismatch, or |time delta| > 150 s → notInTimeWindows; non-authoritative: advance-only updates of cached boots/time, reject regressions | 3414 §2.2.3, §3.2(7) | ✔ | primitives: test_v3 stale-time/boots-regression; flow: test_v3flow discovery+caching, resync-once after reboot, QSnmpEngineIdentity persistence/boots/refusal semantics (flow layer) |
 | USM-6 | Discovery: probe with empty engineID (noAuthNoPriv, empty user) → Report usmStatsUnknownEngineIDs carrying the authoritative engineID; then time sync via authenticated probe → usmStatsNotInTimeWindows Report | 3414 §4 | ✔ | every level: primitives (test_interop_v3 fake engine vs pysnmp manager), manager-product (test_interop_usm discovery transparent in all 8 cells), agent-product (TestInteropV3Agent — QSnmpAgent as authoritative engine discovered and served by a live pysnmp v3 manager, 5 security cells) |
 | USM-7 | CBC-DES privacy: DES key = Kul[0..7] (parity bits ignored), pre-IV = Kul[8..15], IV = pre-IV ⊕ salt, salt never reused under a key; pad to block size | 3414 §8 | ✔ | primitive round-trip + pysnmp cross-decrypt; PRODUCT level: test_interop_usm authPriv-md5-des + authPriv-sha1-des full command cycles vs live pysnmp. pysnmp full-pad-block tolerance (§8.1.1.2); OpenSSL-3 legacy provider required; DES decode/interop-only by default |
 | USM-8 | CFB128-AES-128 privacy: key = Kul[0..15], IV = boots(4,BE) ‖ time(4,BE) ‖ salt(8); salt counter never reused under one key | 3826 §3.1 | ✔ | primitive round-trip + cross-decrypt; PRODUCT level: test_interop_usm authPriv-sha1-aes + authPriv-sha256-aes full cycles vs live pysnmp, plus wrong-priv-password never-decrypts negative |
 | USM-9 | AES-192/AES-256: NOT implemented (no standards-track key-extension — Blumenthal vs Reeder ambiguity); explicit InvalidArgument | (none — drafts only) | n/a | documented decision; revisit only against a concrete interop need |
-| USM-10 | Privacy availability: builds without OpenSSL support noAuthNoPriv + authNoPriv only; requesting priv without the feature → typed error, never silent downgrade | (engineering) | ✔ | QSnmpV3User::validate() refuses authPriv without the feature (typed error, source); #18 adds agent-side anti-downgrade defaults; caveat: no privacy-less build variant in CI yet (noted, non-blocking) |
-| USM-11 | usmStats counters exposed: the six §5 counters as named OIDs + usmStatFromOid() | 3414 §5 | ✔ | shipped with #6 |
-| USM-12 | Anti-downgrade: an authPriv user's time-synchronization probe is itself sent authPriv — a non-authoritative engine never downgrades a user's configured security level for any exchange (only the identity-level discovery probe, which carries no user credentials, is unauthenticated) | 3414 §2.3, §3.2(4) read together; hardening beyond the letter | ✔ | interop-validated BOTH stacks: qsnmp behaves this way by design (#18 finding) and pysnmp does the same natively — the agent-side matrix would fail otherwise; TestInteropV3Agent authPriv cells + test_interop_usm securityLevelBelowUserMinimumRejected pin it from both directions |
+| USM-10 | Privacy availability: builds without OpenSSL support noAuthNoPriv + authNoPriv only; requesting priv without the feature → typed error, never silent downgrade | (engineering) | ✔ | QSnmpV3User::validate() refuses authPriv without the feature (typed error, source); the agent adds anti-downgrade defaults; caveat: no privacy-less build variant in CI yet (noted, non-blocking) |
+| USM-11 | usmStats counters exposed: the six §5 counters as named OIDs + usmStatFromOid() | 3414 §5 | ✔ | shipped with the USM primitives |
+| USM-12 | Anti-downgrade: an authPriv user's time-synchronization probe is itself sent authPriv — a non-authoritative engine never downgrades a user's configured security level for any exchange (only the identity-level discovery probe, which carries no user credentials, is unauthenticated) | 3414 §2.3, §3.2(4) read together; hardening beyond the letter | ✔ | interop-validated BOTH stacks: qsnmp behaves this way by design (found during agent-side v3 work) and pysnmp does the same natively — the agent-side matrix would fail otherwise; TestInteropV3Agent authPriv cells + test_interop_usm securityLevelBelowUserMinimumRejected pin it from both directions |
 
 ---
 
 ## Appendix A — observed pysnmp 7.1.27 deviations (interop baseline)
 
-The interop harness (task #7) uses pysnmp as the reference peer. Known
+The interop harness uses pysnmp as the reference peer. Known
 places where pysnmp itself deviates from the RFCs — do NOT calibrate
 qsnmp against these:
 
@@ -344,8 +343,8 @@ qsnmp against these:
    −8388608, −2^31), or asserts the drop where intentional; (b) pyasn1
    is the non-compliant party — if real-world devices ever hit this, the
    fix is an opt-in leniency flag in asn1's decode_options upstream
-   (report to team-lead; never a local patch). KAT vectors:
-   `/tmp/qsnmp-kat-vectors.txt` (generator `/tmp/qsnmp-kat-gen.py`).
+   (an upstream change; never a local patch). The boundary values
+   listed in (a) serve as the KAT set.
 
 4. **pysnmp 7.1.27 v1arch `send_notification` defects** (both found while
    building the notification fixtures, 2026-06-10):
@@ -374,7 +373,7 @@ qsnmp against these:
 
 ## Appendix B — verification map
 
-Interop suite (task #7), `tests/interop/`, CTest label "interop":
+Interop suite — `tests/interop/`, CTest label "interop":
 
 - `test_interop_codec` — decode-validation: 16 qsnmp-encoded message
   shapes (all 9 PDU tags, every ObjectSyntax type, exceptions, v1 trap,
@@ -398,13 +397,13 @@ Interop suite (task #7), `tests/interop/`, CTest label "interop":
   lossless §3.2→§3.1 v1-trap round-trip and Counter64-in-v1 rejection;
   pysnmp `send_notif.py` → QSnmpTrapListener (v1 trap §3.1 synthesis,
   v2c trap, inform acknowledged — sender exit 0 proves the ack). 8 rows.
-- `test_interop_v3` — task #13 (authored by codec, verified by qa):
+- `test_interop_v3` (independently cross-verified):
   fake authoritative engine from USM primitives vs a real pysnmp v3
   manager — discovery Report, time-sync, HMAC verify both directions,
   encrypt/decrypt; noAuthNoPriv / authNoPriv(MD5, SHA1) /
   authPriv(SHA1+AES128, MD5+DES). Tamper rejection covered by the
   per-byte sweep in `tests/test_v3.cpp`.
-- `test_interop_usm` — task #7 slice (d), product level: QSnmpSession
+- `test_interop_usm` — product level: QSnmpSession
   with QSnmpV3User vs a live pysnmp v3 agent (`responder_v3.py`, 8 USM
   users): full get/walk/set round trips per cell over noAuthNoPriv /
   authNoPriv(MD5, SHA1, SHA256) / authPriv(MD5+DES, SHA1+DES,
@@ -416,14 +415,14 @@ Interop suite (task #7), `tests/interop/`, CTest label "interop":
   16 rows, 0 skips (both DES cells live — legacy provider present).
 - pure-python harness self-test: `selftest.py` (40 cases), proves both
   python sides without qsnmp.
-- `test_interop_v3agent` — task #18 (authored by agent, verified by
-  qa): QSnmpAgent as the RFC 3414 AUTHORITATIVE engine serving a live
+- `test_interop_v3agent` (independently cross-verified):
+  QSnmpAgent as the RFC 3414 AUTHORITATIVE engine serving a live
   pysnmp v3 manager — 5 security cells (noAuthNoPriv, MD5, SHA1,
   SHA1+AES128, MD5+DES) plus wrongKeyNeverAccepted,
   unknownUserOnlyGetsReport, and agentStillServes. 10 rows. Closes
   the both-directions product-level USM story.
 
-Robustness runner (task #8): `tests/robustness/test_robustness_agent`
+Robustness runner: `tests/robustness/test_robustness_agent`
 (CTest label "robustness") — generates the corpus at test time, fires
 all cases at a live QSnmpAgent with a per-case canary; per-case
 expectation from the manifest (discard / answer-allowed /
@@ -447,7 +446,7 @@ thread, resume marshalled to the owning thread): evidenced by
 of a real `std::thread` stopping a pending request, delays cycling
 {0,1,3,10,30} ms to land the stop before the first await, mid-await, and
 racing the event loop. Verified under ThreadSanitizer (g++-14
-`-fsanitize=thread`), independently re-run by team-lead: ZERO warnings
+`-fsanitize=thread`), independently re-run: ZERO warnings
 implicate qsnmp or qtcoroutine code. TSan methodology (do not
 re-derive): (1) concatenate `external/qtcoroutine/tests/tsan.supp` with
 `tests/tsan.supp` (system-library `called_from_lib` entries — libgio/

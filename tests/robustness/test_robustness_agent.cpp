@@ -89,7 +89,8 @@ private slots:
     // test FAILS when they start passing, forcing removal from this map
     // (QEXPECT_FAIL semantics over the aggregated loop).
     void corpusNeverAnswered() {
-        // rb6_* removed 2026-06-10: fixed by task #14 (Oid::withinSmiLimits
+        // rb6_* removed 2026-06-10: fixed by the ObjectName-limits
+        // enforcement (Oid::withinSmiLimits
         // in the agent drop path and Message::validate's encode path).
         const QMap<QString, QString> knownDeviations;
 

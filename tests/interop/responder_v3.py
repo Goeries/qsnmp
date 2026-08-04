@@ -2,7 +2,7 @@
 """pysnmp interop fixture: SNMPv3/USM command responder on loopback.
 
 Same READY protocol and test MIB as responder.py (imported from it), with
-USM users covering the product-level matrix of task #7(d):
+USM users covering the product-level manager-side matrix:
 
     usr-none        noAuthNoPriv
     usr-md5         authNoPriv  HMAC-MD5-96

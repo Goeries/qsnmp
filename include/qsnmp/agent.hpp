@@ -621,7 +621,7 @@ private:
             }
         }
 
-        // RB-6 (task #14): names violating the SMI ObjectName limits (more
+        // RB-6: names violating the SMI ObjectName limits (more
         // than 128 sub-identifiers, or one above 2^32-1, RFC 3416 §4.1) make
         // the message invalid SNMP — silently drop, parse-error path. This
         // also lives in Message::validate() for the encode side; once codec
@@ -1205,7 +1205,7 @@ private:
         return &*m_notify;
     }
 
-    // --- SNMPv3 serving (task #18): the agent as the RFC 3414 authoritative
+    // --- SNMPv3 serving: the agent as the RFC 3414 authoritative
     //     engine. Pure-codec primitives (qsnmp/usm.hpp) + QSnmpEngineIdentity
     //     compose into the §3.2 receive ladder; PDU semantics reuse the same
     //     processors as v2c (RFC 3416 over v3, no v1 translation). ----------- //

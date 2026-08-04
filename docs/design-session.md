@@ -129,7 +129,7 @@ RFC 3416 §4.2.6, then runs the normal verb core — the transport's
 retransmission machinery doubles as the inform delivery guarantee, and
 the Response echo from the receiver is the acknowledgment (§4.2.7).
 
-## SNMPv3 flow (task #12, on the task #6 USM primitives)
+## SNMPv3 flow (on the USM primitives)
 
 Setting `QSnmpSessionConfig::v3User` switches the session to SNMPv3 — the
 same verbs (and walk, and sendInform) run unchanged over the v3 envelope.

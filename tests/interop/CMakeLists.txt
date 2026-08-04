@@ -1,4 +1,4 @@
-# Interop tests against pysnmp/pyasn1 (task #7). Labeled "interop": the CI
+# Interop tests against pysnmp/pyasn1. Labeled "interop": the CI
 # gcc/asan jobs exclude them (-LE interop); the interop job selects them
 # (-L interop) and provides QSNMP_INTEROP_PYTHON. Locally the fixture falls
 # back to the conventional venv at tests/interop/.venv, then python3; tests

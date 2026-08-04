@@ -1,4 +1,4 @@
-# qsnmp Agent engine — design (task #5)
+# qsnmp Agent engine — design
 
 Scope: `include/qsnmp/agent.hpp` — `QSnmpMibRegistry`, `QSnmpAgent`, agent-side
 notifications. Tests: `tests/test_agent.cpp`. Compliance anchor:
@@ -175,10 +175,10 @@ so its suspended frames unwind while the listener/registry still exist.
   itself has no creation model — missing instances are notWritable.
 - No pipelined request processing: strictly serial, by design (registry
   consistency without locks; the FIFO absorbs bursts).
-- v3 (task #6/#12) sits above: this engine is community-based; the v3 message
+- v3 (USM + session flow) sits above: this engine is community-based; the v3 message
   layer reuses the same PDU processing.
 
-## SNMPv3 serving (task #18, added after the original drop)
+## SNMPv3 serving (added after the original drop)
 
 Configured `v3Users` turn the agent into the RFC 3414 authoritative engine.
 Composition, not reimplementation: codec's pure USM primitives

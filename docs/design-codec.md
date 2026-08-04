@@ -1,6 +1,6 @@
-# qsnmp codec layer — design (task #2)
+# qsnmp codec layer — design
 
-Status: implemented and ratified (team decisions 1–3 approved by team-lead).
+Status: implemented; design decisions 1–3 ratified.
 Owner: codec. Scope: pure wire-format/value layer for SNMPv1 + SNMPv2c — no
 sockets; transport and sessions live one layer up.
 
@@ -77,7 +77,7 @@ Key rules baked into this layer:
 - **No semantic validation — by design.** `wire::encode` emits whatever you
   build (only X.690-level constraints like OID validity apply). This is qa's
   ratified escape hatch for generating adversarial/non-compliant packets in
-  robustness tests (task #8). Compliance enforcement is the public layer's
+  robustness tests. Compliance enforcement is the public layer's
   job.
 
 ### Layer B: `qsnmp` public API (error.hpp, oid.hpp, value.hpp, message.hpp)
@@ -134,8 +134,8 @@ Q-prefix), fully owning (no views escape), Qt-bridged.
   soon as decode returns. Two decode-time exceptions that are representational,
   not semantic: an IpAddress/agent-addr whose OCTET STRING is not exactly 4
   octets (QHostAddress cannot hold it; RFC 2578 §7.1.5), and version values
-  other than 0/1 (v3 has a different message structure; refused with a clear
-  error until task #6).
+  other than 0/1 (v3 has a different message structure — V3Message; refused
+  here with a clear error).
 - `Message::validate()` → `std::optional<Error>`: version/PDU/value
   compatibility — Counter64 and exceptions are v2c-only; exceptions only in
   Response-PDUs; Trap-PDU v1-only; GetBulk/Inform/TrapV2/Report v2c-only;
@@ -178,11 +178,11 @@ power-of-two boundaries (−128 → `02 02 ff 80`, INT32_MIN → 5 octets).
 X.690 §8.3.2 forbids this **even in BER** ("the bits of the first octet and
 bit 8 of the second octet shall not all be ones") and the asn1 library
 rightly enforces it, so qsnmp rejects such datagrams at decode.
-Consequence for the pysnmp interop harness (task #7): avoid boundary-negative
+Consequence for the pysnmp interop harness: avoid boundary-negative
 Integer32 values in generated traffic, or expect (correct) rejection. Our
 encoder always emits minimal form, which pysnmp accepts.
 
-## SNMPv3 (task #6 preview)
+## SNMPv3 preview
 
 The v3 message (`msgGlobalData`, `msgSecurityParameters` as OCTET STRING
 containing BER, ScopedPDU) is a different outer structure reusing this

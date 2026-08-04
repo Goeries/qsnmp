@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Line-protocol BER validator for qsnmp-encoded SNMP messages (task #7
-decode-validation: qsnmp encode -> pysnmp/pyasn1 decode -> re-encode).
+"""Line-protocol BER validator for qsnmp-encoded SNMP messages
+(decode-validation: qsnmp encode -> pysnmp/pyasn1 decode -> re-encode).
 
 Protocol (one transaction per line, stdout flushed per reply):
 

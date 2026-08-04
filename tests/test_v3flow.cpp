@@ -1,4 +1,4 @@
-// SNMPv3 protocol-flow tests (task #12): engine discovery, timeliness
+// SNMPv3 protocol-flow tests: engine discovery, timeliness
 // sync and resynchronization, msgID correlation, Report→typed-error
 // mapping, the authenticity response filter, and (when privacy is
 // compiled) encrypted round trips — all against a scripted in-process

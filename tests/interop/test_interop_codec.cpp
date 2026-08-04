@@ -1,4 +1,4 @@
-// Interop decode-validation (task #7, compliance.md Appendix B): every
+// Interop decode-validation (compliance.md Appendix B): every
 // message qsnmp encodes must decode cleanly in an independent stack
 // (pysnmp/pyasn1) and re-encode to the identical bytes.
 //

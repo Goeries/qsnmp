@@ -1,4 +1,4 @@
-// Interop: the REAL QSnmpAgent serving SNMPv3 (task #18) against a live
+// Interop: the REAL QSnmpAgent serving SNMPv3 against a live
 // pysnmp 7.1.27 v3 manager — the product-level counterpart of
 // test_interop_v3.cpp's primitive-level evidence.
 //

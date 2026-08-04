@@ -1,4 +1,4 @@
-// Interop: product-level SNMPv3/USM matrix — task #7 slice (d).
+// Interop: product-level SNMPv3/USM matrix, manager side.
 //
 // QSnmpSession (QSnmpV3User config; discovery, timeliness sync, msgID
 // correlation, sign/verify and encrypt/decrypt all transparent) against a
@@ -11,7 +11,7 @@
 // wrong priv password must never yield plaintext; unknown user surfaces
 // usmStatsUnknownUserNames as a typed Security error [USM-2, V3-MSG-8].
 //
-// The agent->pysnmp direction lands with task #18 (agent-side v3 serving).
+// The agent->pysnmp direction is covered by test_interop_v3agent.
 #include "fixture.hpp"
 
 #include <QtTest/QtTest>

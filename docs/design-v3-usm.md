@@ -1,8 +1,8 @@
-# qsnmp SNMPv3 + USM — design and implementation notes (task #6)
+# qsnmp SNMPv3 + USM — design and implementation notes
 
 Status: IMPLEMENTED — wire_v3.hpp, v3message.hpp, usm.hpp, test_v3.cpp
-(20 cases). The usm.hpp signatures are STABLE as of task #6 completion
-(consumed by #12 flow layer and #13 interop evidence). Cross-validation
+(20 cases). The usm.hpp signatures are STABLE
+(consumed by the session flow layer and the interop evidence). Cross-validation
 against pysnmp 7.1 holds in BOTH directions at primitive level:
 qsnmp verifies+decrypts pysnmp-produced messages (committed vectors in
 tests/data/v3_pysnmp_vectors.txt: authNoPriv SHA1, authPriv SHA1+AES /
@@ -120,7 +120,7 @@ Resolved decision 4.
 - Priv round-trips + cross-decrypt with pysnmp; DES only when the legacy
   provider loads.
 
-## Resolved decisions (team-lead ruling + #6↔#12 co-design with manager)
+## Resolved decisions (co-designed with the session flow layer)
 1. **Separate `qsnmp::V3Message`** — the v3 envelope shares nothing structural
    with the v1/v2c wrapper except the PDU CHOICE (reused inside ScopedPDU);
    transport/session dispatch on the version octet.
@@ -129,8 +129,8 @@ Resolved decision 4.
    stored state and no I/O (testable against the KAT file alone). Manager's
    `QSnmpSession` holds the non-authoritative per-target context (engineID
    cache, boots/time sync, localized-key cache); the Agent holds the
-   authoritative one. Joint UsmContext sketch happens in #12.
-3. **Split primitives, not a one-shot decode** (team-lead concurs): envelope
+   authoritative one. The joint UsmContext sketch lives with the flow layer.
+3. **Split primitives, not a one-shot decode**: envelope
    encode/decode (no crypto) / sign / verify / encryptScopedPdu /
    decryptScopedPdu as separate pure functions — RFC 3414 §3.2 is inherently
    staged (parse envelope → look up user by engineID+name → verify → decrypt

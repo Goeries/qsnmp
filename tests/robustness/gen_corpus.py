@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic malformed-datagram corpus generator (task #8, RB-* rows of
+"""Deterministic malformed-datagram corpus generator (RB-* rows of
 docs/compliance.md).
 
 Emits raw UDP payloads into an output directory plus a manifest.json that
@@ -154,7 +154,7 @@ for _ in range(2000):
     deep = tlv(0x30, deep)
 add("rb5_nesting_wellformed", "RB-5",
     "2000-deep well-formed nested SEQUENCEs as message data", deep)
-# Team ruling (team-lead, 2026-06-10): RFC 3417 §8's definite-length rule
+# Ratified ruling (DEV-2, 2026-06-10): RFC 3417 §8's definite-length rule
 # constrains ENCODERS; receivers may be liberal. asn1 decodes indefinite
 # safely (depth-limited), so answering is CORRECT — expect a normal answer.
 add("rb5_indefinite_length", "RB-5",
@@ -255,7 +255,7 @@ add("rb9_unsolicited_response", "RB-9",
             pdu(0xA2, 0x7654, varbind(SYSDESCR, tlv(0x04, b"spoof")))))
 
 # RB-12: malformed responses (manager-side decode) ----------------------------
-# Team ruling (team-lead, 2026-06-10): Get-class value fields are IGNORED
+# Ratified ruling (RAT-4, 2026-06-10): Get-class value fields are IGNORED
 # per RFC 3416 §4.2.1, so answering is correct. Set-class is different —
 # the value matters there, and an exception marker can never be a valid
 # assignment type: expect a wrongType(7) error RESPONSE, not a drop.
