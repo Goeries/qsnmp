@@ -12,8 +12,22 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
     message(FATAL_ERROR "qsnmp requires GCC >= 14.2 (found ${CMAKE_CXX_COMPILER_VERSION}); configure with -DCMAKE_CXX_COMPILER=g++-14")
 endif()
 
-add_subdirectory(external/asn1)
-add_subdirectory(external/qtcoroutine)
+# Vendored dependencies, guarded: a parent project that already provides
+# these targets (its own submodule pins) wins, and the copies under
+# external/ then serve only standalone builds and CI.
+if(NOT TARGET asn1::asn1)
+    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/asn1/CMakeLists.txt)
+        message(FATAL_ERROR "external/asn1 submodule is not initialized; run: git submodule update --init")
+    endif()
+    add_subdirectory(external/asn1)
+endif()
+
+if(NOT TARGET qtcoroutine::qtcoroutine)
+    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/qtcoroutine/CMakeLists.txt)
+        message(FATAL_ERROR "external/qtcoroutine submodule is not initialized; run: git submodule update --init")
+    endif()
+    add_subdirectory(external/qtcoroutine)
+endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Network)
 

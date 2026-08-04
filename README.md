@@ -315,6 +315,12 @@ transitively. SNMPv3 privacy (AES/DES) additionally needs OpenSSL —
 controlled by `QSNMP_WITH_PRIVACY` (default: auto-detect; without it the
 library still builds and serves noAuthNoPriv/authNoPriv).
 
+If your project already vendors [asn1](https://github.com/Goeries/asn1) or
+[QtCoroutine](https://github.com/Goeries/qtcoroutine), make their targets
+available before `add_subdirectory(external/qsnmp)`: qsnmp only adds its
+own copies when `asn1::asn1` / `qtcoroutine::qtcoroutine` do not exist yet,
+so the parent project's pins win and nothing is built twice.
+
 ## Requirements
 
 - C++23 — GCC >= 14.2 (Clang 18 with libstdc++ lacks `std::expected`)
