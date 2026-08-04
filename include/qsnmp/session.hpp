@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QMap>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QString>
 
@@ -282,6 +283,26 @@ struct QSnmpWalkOptions {
     bool useGetBulk = true;
 };
 
+// One conceptual-table row assembled by walkTable: the index suffix that
+// keys the row (RFC 2578 §7.7) and its cells by column arc.
+struct QSnmpTableRow {
+    Oid index;           // the arcs after the column arc
+    QString indexDotted; // the same, pre-rendered dotted-decimal
+    // column arc -> cell value; sparse tables leave holes.
+    QMap<quint64, Value> columns;
+
+    friend bool operator==(const QSnmpTableRow &, const QSnmpTableRow &) = default;
+};
+
+struct QSnmpTableOptions {
+    // Column arcs to retrieve (e.g. {2, 8} for ifDescr + ifOperStatus).
+    // Empty: one walk of the whole entry subtree. Non-empty: one walk per
+    // declared column subtree, run concurrently — cheaper than walking a
+    // wide table when few of its columns are wanted.
+    QList<quint64> columns;
+    QSnmpWalkOptions walk{}; // applies to each underlying walk
+};
+
 // A manager-side conversation with one agent. One session per thread; the
 // session must outlive every task it returns.
 class QSnmpSession {
@@ -440,6 +461,58 @@ public:
         }
     }
 
+    // Retrieves a conceptual table (RFC 2578 §7.7): walks the subtree
+    // under `entryOid` (e.g. ifEntry, 1.3.6.1.2.1.2.2.1) and groups the
+    // entryOid.column.index varbinds into rows keyed by index suffix,
+    // returned in MIB index order. With options.columns set, only the
+    // declared column subtrees are walked — concurrently, on this one
+    // session. Varbinds in the subtree not shaped like a table cell (no
+    // index arcs after the column arc) are skipped.
+    QtCoroutine::QTask<SnmpResult<QList<QSnmpTableRow>>> walkTable(Oid entryOid, QSnmpTableOptions options = {},
+                                                                   std::stop_token st = {}) {
+        QMap<Oid, QSnmpTableRow> rows; // ascending-key iteration == MIB index order
+
+        if (options.columns.isEmpty()) {
+            auto walked = co_await walk(entryOid, options.walk, st);
+            if (!walked)
+                co_return std::unexpected(walked.error());
+            for (VarBind & vb : *walked)
+                addTableCell(rows, entryOid, std::move(vb));
+            co_return rows.values();
+        }
+
+        QList<quint64> columns = options.columns;
+        std::ranges::sort(columns);
+        columns.erase(std::ranges::unique(columns).begin(), columns.end());
+
+        // One eagerly-started walk per declared column, sharing the
+        // transport's in-flight correlation; a walk that fails hard stops
+        // the siblings through the shared stop source (chained to the
+        // caller's token), as for getAll.
+        std::stop_source stop;
+        std::stop_callback chain(st, [&stop] { stop.request_stop(); });
+        std::vector<QtCoroutine::QTask<SnmpResult<QList<VarBind>>>> walks;
+        walks.reserve(static_cast<std::size_t>(columns.size()));
+        for (const quint64 column : columns)
+            walks.push_back(walkTableColumn(entryOid.appended(column), options.walk, stop));
+
+        std::optional<QSnmpError> firstError;
+        for (auto & columnWalk : walks) {
+            auto result = co_await columnWalk;
+            if (!result) {
+                // Keep the root cause, not the cancellations it induced.
+                if (!firstError || (firstError->isCancelled() && !result.error().isCancelled()))
+                    firstError = std::move(result.error());
+            } else if (!firstError) {
+                for (VarBind & vb : *result)
+                    addTableCell(rows, entryOid, std::move(vb));
+            }
+        }
+        if (firstError)
+            co_return std::unexpected(std::move(*firstError));
+        co_return rows.values();
+    }
+
     // Sends an acknowledged notification (InformRequest, RFC 3416 §4.2.6/7;
     // v2c only). sysUpTime.0 and snmpTrapOID.0 are prepended automatically;
     // resolves once the receiver acknowledges with a Response, retrying per
@@ -527,6 +600,32 @@ private:
         if (!result && !result.error().isCancelled())
             stop.request_stop();
         co_return result;
+    }
+
+    // One declared-column walk for walkTable: a hard failure stops the
+    // sibling column walks. The stop source lives in walkTable's frame,
+    // which awaits every walk before returning.
+    QtCoroutine::QTask<SnmpResult<QList<VarBind>>> walkTableColumn(Oid columnRoot, QSnmpWalkOptions options,
+                                                                   std::stop_source & stop) {
+        auto result = co_await walk(std::move(columnRoot), options, stop.get_token());
+        if (!result && !result.error().isCancelled())
+            stop.request_stop();
+        co_return result;
+    }
+
+    // entryOid.column.index → one cell of `rows`. A varbind with no index
+    // arcs after the column cannot belong to a conceptual table and is
+    // skipped; subtree membership is already guaranteed by walk().
+    static void addTableCell(QMap<Oid, QSnmpTableRow> & rows, const Oid & entryOid, VarBind vb) {
+        if (vb.oid.size() < entryOid.size() + 2)
+            return;
+        const auto arcs = vb.oid.arcs();
+        const quint64 column = arcs[static_cast<std::size_t>(entryOid.size())];
+        Oid index{std::vector<quint64>(arcs.begin() + entryOid.size() + 1, arcs.end())};
+        auto it = rows.find(index);
+        if (it == rows.end())
+            it = rows.insert(index, QSnmpTableRow{index, index.toString(), {}});
+        it->columns.insert(column, std::move(vb.value));
     }
 
     // The shared verb core: allocate id, encode, send with retries, decode

@@ -56,6 +56,7 @@ One session per target agent. Coroutine verbs, each returning
 | `set(varbinds)` | §4.2.5 |
 | `getAll(oids, options)` | multi-OID get for lists of any size: splits into GETs of at most `options.maxPerRequest` varbinds, runs the chunks concurrently, merges results in request order; recovers from `tooBig` (and v3 over-`msgMaxSize` requests) by halving the offending chunk |
 | `walk(root, options)` | subtree retrieval: getNext on v1, getBulk on v2c (`options.useGetBulk = false` to force getNext); terminates on `endOfMibView` / subtree exit; aborts looping agents (non-increasing OIDs) |
+| `walkTable(entryOid, options)` | conceptual-table retrieval (RFC 2578 §7.7): groups the entry subtree's varbinds into rows — index suffix (pre-rendered dotted-decimal) → column arc → `Value` — in MIB index order; `options.columns` restricts to the declared column subtrees, walked concurrently |
 | `sendInform(trapOid, varbinds)` | acknowledged notification (§4.2.6/7); `sysUpTime.0` and `snmpTrapOID.0` prepended automatically; the transport's retransmission machinery doubles as the delivery guarantee |
 
 Every request gets per-attempt timeout × retransmission (default 1 s × 3,

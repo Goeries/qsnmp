@@ -103,6 +103,24 @@ error, not the induced cancellations, is returned.
   byte-identical to what net-snmp sends for the same walk. Subtree
   membership still checks against the original root.
 
+### walkTable(entryOid, options)
+
+Conceptual-table retrieval on top of `walk` — the RFC 2578 §7.7 grouping
+step, which is pure SNMP semantics: a cell's name is
+`entryOid.column.index`, so each varbind splits at the entry length into
+its column arc and index suffix. Cells collect into
+`QSnmpTableRow{index, indexDotted, columns}` keyed by column arc; rows
+return sorted by index `Oid` (lexicographic arc order — MIB index
+order). Sparse tables leave holes in `columns`; varbinds in the subtree
+with no index arcs after the column are not cells and are skipped.
+
+`options.columns` restricts retrieval to the declared column subtrees
+(`entryOid.c` each, deduplicated) — one walk per column, run
+concurrently like getAll's chunks (shared stop source chained to the
+caller's token, root-cause error preference). Cheaper than walking a
+wide table when the caller wants few of its columns. `options.walk`
+applies to each underlying walk.
+
 ### sendInform(trapOid, varbinds)
 
 v2c only (rejected on v1 sessions before any send). Prepends
@@ -201,7 +219,10 @@ count, single-OID tooBig surfacing, root-cause error over induced
 cancellations, exception passthrough, empty input),
 community and PDU-type mismatches, v2c bulk walk across batches with
 subtree exit, v1 walk with noSuchName termination, non-increasing-OID
-guard, maxResults cap, inform standard-varbind injection + ack await +
+guard, maxResults cap, walkTable (row/column grouping, multi-arc +
+sparse indexes with non-cell skipping, declared-column restriction with
+dedupe and probe confinement, v1, per-column failure root cause, empty
+table), inform standard-varbind injection + ack await +
 retransmit-to-timeout + v1 rejection, trap listener for v1
 (generic + enterprise-specific mapping) and v2c traps, end-to-end inform
 ack (session ↔ listener), malformed/foreign skipping, and prompt

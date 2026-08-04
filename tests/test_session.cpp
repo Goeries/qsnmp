@@ -1,8 +1,9 @@
 // Manager session tests against a scripted loopback fake agent:
-// verbs (get/getNext/getBulk/set), typed error mapping, per-varbind v2c
-// exceptions, walk (v1 + v2c, termination and loop guard), inform sender,
-// trap listener (v1 trap, v2c trap, inform acknowledgment), and the
-// shallow peekRequestId used for transport correlation.
+// verbs (get/getNext/getBulk/set), getAll chunking and tooBig recovery,
+// typed error mapping, per-varbind v2c exceptions, walk (v1 + v2c,
+// termination and loop guard), walkTable row/column grouping, inform
+// sender, trap listener (v1 trap, v2c trap, inform acknowledgment), and
+// the shallow peekRequestId used for transport correlation.
 #include <QtTest/QtTest>
 
 #include <algorithm>
@@ -96,6 +97,30 @@ QSnmpSessionConfig configFor(const FakeAgent & agent, Version version = Version:
 
 const Oid sysDescr0 = oid("1.3.6.1.2.1.1.1.0");
 const Oid sysUpTime0 = oid("1.3.6.1.2.1.1.3.0");
+
+// A scripted MIB for walk-shaped tests: `leaves` in lexicographic order;
+// answers GetNext/GetBulk with successors, and past the end with
+// endOfMibView (v2c) or noSuchName (v1, which has neither exception).
+FakeAgent::Script mibScript(QList<VarBind> leaves) {
+    return [leaves = std::move(leaves)](const Message & m) -> std::optional<Message> {
+        const Pdu & req = std::get<Pdu>(m.pdu);
+        if (req.type != PduType::GetNextRequest && req.type != PduType::GetBulkRequest)
+            return std::nullopt;
+        const qint32 count = req.type == PduType::GetBulkRequest ? req.maxRepetitions : 1;
+        qsizetype i = 0;
+        while (i < leaves.size() && !(req.varbinds[0].oid < leaves[i].oid))
+            ++i;
+        QList<VarBind> out;
+        for (qsizetype k = 0; k < count && i + k < leaves.size(); ++k)
+            out.append(leaves[i + k]);
+        if (out.isEmpty()) {
+            if (m.version == Version::V1)
+                return respond(m, req.varbinds, ErrorStatus::NoSuchName, 1);
+            out.append(VarBind{req.varbinds[0].oid, Value::endOfMibView()});
+        }
+        return respond(m, std::move(out));
+    };
+}
 
 } // namespace
 
@@ -653,6 +678,140 @@ private slots:
         const auto r = waitFor(session.walk(Oid{1, 3, 6, 1, 9}, {.maxRepetitions = 1, .maxResults = 4}));
         QVERIFY(r.has_value());
         QCOMPARE(r->size(), 4);
+    }
+
+    // ---- walkTable --------------------------------------------------
+
+    void walkTableGroupsRowsAndColumns() {
+        const Oid ifEntry = oid("1.3.6.1.2.1.2.2.1");
+        FakeAgent agent(mibScript({
+            {oid("1.3.6.1.2.1.2.2.1.1.1"), Value::integer(1)},
+            {oid("1.3.6.1.2.1.2.2.1.1.2"), Value::integer(2)},
+            {oid("1.3.6.1.2.1.2.2.1.2.1"), Value::octetString(u"eth0")},
+            {oid("1.3.6.1.2.1.2.2.1.2.2"), Value::octetString(u"eth1")},
+            {oid("1.3.6.1.2.1.2.2.1.10.1"), Value::counter32(100)},
+            {oid("1.3.6.1.2.1.2.2.1.10.2"), Value::counter32(200)},
+            {oid("1.3.6.1.2.1.2.3.0"), Value::integer(9)}, // outside the entry
+        }));
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.walkTable(ifEntry));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 2);
+        const QSnmpTableRow & first = r->at(0);
+        QCOMPARE(first.index, Oid{1});
+        QCOMPARE(first.indexDotted, QStringLiteral("1"));
+        QCOMPARE(first.columns.size(), 3);
+        QCOMPARE(first.columns.value(1).integer(), std::optional<qint32>(1));
+        QCOMPARE(first.columns.value(2).octetString(), std::optional<QByteArray>("eth0"));
+        QCOMPARE(first.columns.value(10).counter32(), std::optional<quint32>(100));
+        const QSnmpTableRow & second = r->at(1);
+        QCOMPARE(second.indexDotted, QStringLiteral("2"));
+        QCOMPARE(second.columns.value(2).octetString(), std::optional<QByteArray>("eth1"));
+        QCOMPARE(second.columns.value(10).counter32(), std::optional<quint32>(200));
+    }
+
+    void walkTableMultiArcIndexesAndSparseRows() {
+        const Oid entry = oid("1.3.6.1.4.1.4242.7.1");
+        FakeAgent agent(mibScript({
+            {oid("1.3.6.1.4.1.4242.7.1.1.2"), Value::integer(2)},
+            {oid("1.3.6.1.4.1.4242.7.1.1.10.1"), Value::integer(101)},
+            {oid("1.3.6.1.4.1.4242.7.1.2.2"), Value::octetString(u"b")},
+            {oid("1.3.6.1.4.1.4242.7.1.3"), Value::integer(77)}, // no index arcs: not a cell
+            {oid("1.3.6.1.4.1.4242.9.0"), Value::integer(9)},    // outside the entry
+        }));
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.walkTable(entry));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 2);
+        QCOMPARE(r->at(0).indexDotted, QStringLiteral("2"));
+        QCOMPARE(r->at(0).columns.size(), 2);
+        QCOMPARE(r->at(1).index, (Oid{10, 1}));
+        QCOMPARE(r->at(1).indexDotted, QStringLiteral("10.1"));
+        QCOMPARE(r->at(1).columns.size(), 1); // sparse: column 2 has no cell for 10.1
+        QCOMPARE(r->at(1).columns.value(1).integer(), std::optional<qint32>(101));
+        QVERIFY(!r->at(1).columns.contains(2));
+    }
+
+    void walkTableDeclaredColumnsOnly() {
+        const Oid entry = oid("1.3.6.1.4.1.4242.8.1");
+        QList<VarBind> leaves;
+        for (quint64 col = 1; col <= 4; ++col)
+            for (quint64 row = 1; row <= 2; ++row)
+                leaves.append({entry.appended(col).appended(row), Value::integer(static_cast<qint32>(col * 10 + row))});
+        QList<Oid> cursors;
+        FakeAgent agent([&cursors, inner = mibScript(leaves)](const Message & m) -> std::optional<Message> {
+            cursors.append(std::get<Pdu>(m.pdu).varbinds[0].oid);
+            return inner(m);
+        });
+        QSnmpSession session(configFor(agent));
+
+        // Unsorted with a duplicate — normalized to columns {1, 3}.
+        const auto r = waitFor(session.walkTable(entry, {.columns = {3, 1, 1}}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 2);
+        for (const QSnmpTableRow & row : *r) {
+            QCOMPARE(row.columns.size(), 2);
+            QVERIFY(row.columns.contains(1));
+            QVERIFY(row.columns.contains(3));
+        }
+        QCOMPARE(r->at(0).columns.value(3).integer(), std::optional<qint32>(31));
+        // Only the two declared column subtrees were ever probed.
+        QVERIFY(!cursors.isEmpty());
+        for (const Oid & cursor : cursors)
+            QVERIFY(cursor.startsWith(entry.appended(1)) || cursor.startsWith(entry.appended(3)));
+    }
+
+    void walkTableWorksOnV1() {
+        const Oid entry = oid("1.3.6.1.4.1.4242.6.1");
+        // No leaf after the table: v1 end-of-mib is a noSuchName error.
+        FakeAgent agent(mibScript({
+            {oid("1.3.6.1.4.1.4242.6.1.1.1"), Value::integer(1)},
+            {oid("1.3.6.1.4.1.4242.6.1.2.1"), Value::octetString(u"a")},
+        }));
+        QSnmpSession session(configFor(agent, Version::V1));
+
+        const auto r = waitFor(session.walkTable(entry));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->size(), 1);
+        QCOMPARE(r->at(0).indexDotted, QStringLiteral("1"));
+        QCOMPARE(r->at(0).columns.size(), 2);
+    }
+
+    void walkTableColumnFailureKeepsRootCause() {
+        const Oid entry = oid("1.3.6.1.4.1.4242.5.1");
+        FakeAgent agent([entry, inner = mibScript({
+                                    {oid("1.3.6.1.4.1.4242.5.1.1.1"), Value::integer(1)},
+                                    {oid("1.3.6.1.4.1.4242.5.1.2.1"), Value::integer(2)},
+                                })](const Message & m) -> std::optional<Message> {
+            const Pdu & req = std::get<Pdu>(m.pdu);
+            if (req.varbinds[0].oid.startsWith(entry.appended(2)))
+                return respond(m, req.varbinds, ErrorStatus::GenErr, 1);
+            return inner(m);
+        });
+        QSnmpSession session(configFor(agent));
+
+        const auto r = waitFor(session.walkTable(entry, {.columns = {1, 2}}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::AgentError);
+        QCOMPARE(r.error().errorStatus(), ErrorStatus::GenErr);
+        QVERIFY(!r.error().isCancelled());
+    }
+
+    void walkTableEmptyTable() {
+        const Oid entry = oid("1.3.6.1.4.1.4242.4.1");
+        FakeAgent agent(mibScript({
+            {oid("1.3.6.1.4.1.4242.4.9.0"), Value::integer(9)}, // nothing under the entry
+        }));
+        QSnmpSession session(configFor(agent));
+
+        const auto full = waitFor(session.walkTable(entry));
+        QVERIFY(full.has_value());
+        QVERIFY(full->isEmpty());
+        const auto restricted = waitFor(session.walkTable(entry, {.columns = {1, 2}}));
+        QVERIFY(restricted.has_value());
+        QVERIFY(restricted->isEmpty());
     }
 
     // ---- inform sender ----------------------------------------------
