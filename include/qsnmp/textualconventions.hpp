@@ -12,6 +12,7 @@
 
 #include <QtCore/QDateTime>
 #include <QtCore/QString>
+#include <QtCore/QTimeZone>
 
 #include <qsnmp/value.hpp>
 
@@ -40,8 +41,8 @@ namespace qsnmp::tc {
 }
 
 // RFC 2579 DateAndTime: an OCTET STRING of 8 octets (local time, zone
-// unspecified on the wire — mapped to Qt::LocalTime) or 11 octets (with a
-// UTC offset — mapped to Qt::OffsetFromUTC). Field ranges are validated;
+// unspecified on the wire — mapped to Qt::LocalTime) or 11 octets (the
+// UTC offset preserved — see offsetFromUtc()). Field ranges are validated;
 // the leap second (seconds = 60) normalizes to the following :00. Render
 // ISO 8601 with QDateTime::toString(Qt::ISODate / Qt::ISODateWithMs).
 [[nodiscard]] inline std::optional<QDateTime> dateAndTime(const Value & v) {
@@ -63,7 +64,7 @@ namespace qsnmp::tc {
         if ((direction != '+' && direction != '-') || offsetHours > 13 || offsetMinutes > 59)
             return std::nullopt;
         const int offset = (direction == '-' ? -1 : 1) * (offsetHours * 3600 + offsetMinutes * 60);
-        dt = QDateTime(date, time, Qt::OffsetFromUTC, offset);
+        dt = QDateTime(date, time, QTimeZone(offset));
     } else {
         dt = QDateTime(date, time);
     }

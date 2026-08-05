@@ -194,12 +194,13 @@ private slots:
         QCOMPARE(local->time(), QTime(13, 45, 30, 500));
         QCOMPARE(local->timeSpec(), Qt::LocalTime);
 
-        // 11-octet form carries a UTC offset ("+02:00").
+        // 11-octet form carries a UTC offset ("+02:00") — the offset and
+        // the instant survive (13:45:30.5+02:00 == 11:45:30.5Z).
         const auto offset = tc::dateAndTime(Value::octetString(base + QByteArray("+\x02\x00", 3)));
         QVERIFY(offset.has_value());
-        QCOMPARE(offset->timeSpec(), Qt::OffsetFromUTC);
         QCOMPARE(offset->offsetFromUtc(), 7200);
         QCOMPARE(offset->time(), QTime(13, 45, 30, 500));
+        QCOMPARE(*offset, QDateTime(QDate(2026, 8, 4), QTime(11, 45, 30, 500), QTimeZone::utc()));
         const auto negative = tc::dateAndTime(Value::octetString(base + QByteArray("-\x0b\x1e", 3)));
         QVERIFY(negative.has_value());
         QCOMPARE(negative->offsetFromUtc(), -(11 * 3600 + 30 * 60));
