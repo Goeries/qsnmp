@@ -22,6 +22,6 @@ namespace qsnmp {
 
 inline constexpr int version_major = 0;
 inline constexpr int version_minor = 2;
-inline constexpr int version_patch = 0;
+inline constexpr int version_patch = 1;
 
 } // namespace qsnmp
