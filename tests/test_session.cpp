@@ -2,8 +2,9 @@
 // verbs (get/getNext/getBulk/set), getAll chunking and tooBig recovery,
 // typed error mapping, per-varbind v2c exceptions, walk (v1 + v2c,
 // termination and loop guard), walkTable row/column grouping, inform
-// sender, trap listener (v1 trap, v2c trap, inform acknowledgment), and
-// the shallow peekRequestId used for transport correlation.
+// sender, trap listener (v1 trap, v2c trap, inform acknowledgment), the
+// shallow peekRequestId used for transport correlation, and the v3 engine
+// ID accessor and check against the library's own QSnmpAgent.
 #include <QtTest/QtTest>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 
 #include <QtCoroutine/qtask.hpp>
 #include <QtCoroutine/qtcoroutine.hpp>
+#include <qsnmp/agent.hpp>
 #include <qsnmp/session.hpp>
 
 using namespace std::chrono_literals;
@@ -121,6 +123,235 @@ FakeAgent::Script mibScript(QList<VarBind> leaves) {
         return respond(m, std::move(out));
     };
 }
+
+// ---- SNMPv3 against the library's own agent ---------------------------
+
+const QByteArray v3UserName = QByteArrayLiteral("pin-user");
+const QByteArray v3AuthPassword = QByteArrayLiteral("pin-authpass");
+
+// A QSnmpAgent on an ephemeral loopback port serving sysDescr.0 to the
+// "public" community and to one SHA-1 authNoPriv v3 user. Without
+// persistence callbacks every start() creates a fresh engine identity;
+// `persistIdentity` keeps it (and bumps boots) across restarts instead.
+class LocalAgent {
+public:
+    explicit LocalAgent(bool persistIdentity = false)
+        : m_agent(makeConfig(persistIdentity ? &m_store : nullptr)) {
+        m_agent.mib().insert(sysDescr0, Value::octetString(u"qsnmp agent"));
+        const auto started = m_agent.start();
+        Q_ASSERT(started.has_value());
+    }
+
+    Endpoint endpoint() const {
+        return {QHostAddress(QHostAddress::LocalHost), m_agent.localPort()};
+    }
+
+    QByteArray engineId() {
+        return m_agent.engineIdentity()->engineId();
+    }
+
+    quint32 boots() {
+        return m_agent.engineIdentity()->boots();
+    }
+
+    const QSnmpAgentStats & stats() const {
+        return m_agent.stats();
+    }
+
+    QSnmpAgent & agent() {
+        return m_agent;
+    }
+
+    // stop() + start() on the same socket: a device restart. The engine ID
+    // changes unless the identity is persisted.
+    bool restart() {
+        m_agent.stop();
+        if (!QTest::qWaitFor([this] { return !m_agent.isRunning(); }))
+            return false;
+        return m_agent.start().has_value();
+    }
+
+private:
+    static QSnmpAgentConfig makeConfig(std::optional<QSnmpEngineIdentity::State> * store) {
+        QSnmpAgentConfig cfg;
+        cfg.address = QHostAddress::LocalHost;
+        cfg.port = 0;
+        QSnmpV3AgentUser user;
+        user.userName = v3UserName;
+        user.authProtocol = usm::AuthProtocol::Sha1;
+        user.authPassword = v3AuthPassword;
+        cfg.v3Users = {user};
+        if (store != nullptr) {
+            cfg.loadEngineState = [store] { return *store; };
+            cfg.saveEngineState = [store](const QSnmpEngineIdentity::State & s) {
+                *store = s;
+                return true;
+            };
+        }
+        return cfg;
+    }
+
+    std::optional<QSnmpEngineIdentity::State> m_store; // before m_agent: its config refers to it
+    QSnmpAgent m_agent;
+};
+
+// Forwards datagrams between a session and an upstream agent and keeps a
+// copy of everything the session sent: the record of what went on the wire.
+// An interceptor can answer a datagram in the agent's place.
+class RecordingRelay {
+public:
+    // Returns the reply for a datagram from the session, or nullopt to
+    // forward it to the agent. Intercepted datagrams are recorded too.
+    using Interceptor = std::function<std::optional<QByteArray>(const QByteArray & datagram)>;
+
+    explicit RecordingRelay(Endpoint upstream)
+        : m_upstream(std::move(upstream)) {
+        const bool front = m_front.bind(QHostAddress::LocalHost, 0);
+        const bool back = m_back.bind(QHostAddress::LocalHost, 0);
+        Q_ASSERT(front && back);
+        QObject::connect(&m_front, &QUdpSocket::readyRead, &m_front, [this] {
+            while (m_front.hasPendingDatagrams()) {
+                const QNetworkDatagram d = m_front.receiveDatagram();
+                m_client = {d.senderAddress(), static_cast<quint16>(d.senderPort())};
+                m_sent.append(d.data());
+                if (m_interceptor) {
+                    if (const auto reply = m_interceptor(d.data())) {
+                        ++m_intercepted;
+                        m_front.writeDatagram(*reply, m_client.address, m_client.port);
+                        continue;
+                    }
+                }
+                m_back.writeDatagram(d.data(), m_upstream.address, m_upstream.port);
+            }
+        });
+        QObject::connect(&m_back, &QUdpSocket::readyRead, &m_back, [this] {
+            while (m_back.hasPendingDatagrams()) {
+                const QNetworkDatagram d = m_back.receiveDatagram();
+                m_front.writeDatagram(d.data(), m_client.address, m_client.port);
+            }
+        });
+    }
+
+    Endpoint endpoint() const {
+        return {QHostAddress(QHostAddress::LocalHost), m_front.localPort()};
+    }
+
+    void setInterceptor(Interceptor interceptor) {
+        m_interceptor = std::move(interceptor);
+    }
+
+    // Datagrams the interceptor answered.
+    int intercepted() const {
+        return m_intercepted;
+    }
+
+    // Every datagram the session sent.
+    qsizetype sentCount() const {
+        return m_sent.size();
+    }
+
+    // v3 messages with the authentication flag set (authNoPriv or authPriv),
+    // optionally only those addressed to `engineId`.
+    qsizetype authenticatedSent(const std::optional<QByteArray> & engineId = std::nullopt) const {
+        return std::ranges::count_if(m_sent, [&engineId](const QByteArray & datagram) {
+            const auto msg = V3Message::decode(datagram);
+            return msg && msg->securityLevel != SecurityLevel::NoAuthNoPriv &&
+                   (!engineId || msg->usm.engineId == *engineId);
+        });
+    }
+
+    // v3 discovery probes: noAuthNoPriv with an empty engine ID.
+    qsizetype probesSent() const {
+        return std::ranges::count_if(m_sent, [](const QByteArray & datagram) {
+            const auto msg = V3Message::decode(datagram);
+            return msg && msg->securityLevel == SecurityLevel::NoAuthNoPriv && msg->usm.engineId.isEmpty();
+        });
+    }
+
+private:
+    QUdpSocket m_front; // the session's target
+    QUdpSocket m_back;  // talks to the agent
+    Endpoint m_upstream;
+    Endpoint m_client;
+    QList<QByteArray> m_sent;
+    Interceptor m_interceptor;
+    int m_intercepted = 0;
+};
+
+// An authenticated v3 message from the session, decoded (nullopt for
+// anything else). Its ScopedPDU is readable: the tests use authNoPriv.
+std::optional<V3Message> authenticatedMessage(const QByteArray & datagram) {
+    auto msg = V3Message::decode(datagram);
+    if (!msg || msg->securityLevel == SecurityLevel::NoAuthNoPriv || msg->scopedPdu() == nullptr)
+        return std::nullopt;
+    return std::move(*msg);
+}
+
+// The session's time-sync message carries no varbinds; requests do.
+bool isTimeSync(const V3Message & msg) {
+    return msg.scopedPdu()->pdu.varbinds.isEmpty();
+}
+
+// The unauthenticated Report an agent sends back for a message it will not
+// process: usmStats counter `stat`, `engineId` as the authoritative engine.
+// pysnmp 7.1.30 answers a request addressed to an engine ID it no longer
+// has with usmStatsUnknownUserNames and its new engine ID.
+QByteArray usmReport(const V3Message & request, usm::UsmStat stat, const QByteArray & engineId) {
+    Pdu pdu;
+    pdu.type = PduType::Report;
+    pdu.requestId = request.requestId().value_or(0);
+    pdu.varbinds = {VarBind{usm::usmStatsOid(stat), Value::counter32(1)}};
+    V3Message report;
+    report.msgId = request.msgId;
+    report.usm.engineId = engineId;
+    report.usm.userName = request.usm.userName;
+    report.scopedPduData = ScopedPdu{engineId, {}, std::move(pdu)};
+    const auto bytes = report.encode();
+    Q_ASSERT(bytes.has_value());
+    return *bytes;
+}
+
+QSnmpSessionConfig v3ConfigFor(const Endpoint & target) {
+    QSnmpSessionConfig cfg;
+    cfg.target = target;
+    cfg.bindAddress = QHostAddress::LocalHost;
+    cfg.retry = {300ms, 1};
+    QSnmpV3User user;
+    user.userName = v3UserName;
+    user.authProtocol = usm::AuthProtocol::Sha1;
+    user.authPassword = v3AuthPassword;
+    user.securityLevel = SecurityLevel::AuthNoPriv;
+    cfg.v3User = user;
+    return cfg;
+}
+
+// Trust on first use: pins the first engine ID it sees, refuses any other.
+struct PinningCheck {
+    QByteArray pinned;
+    QList<QByteArray> seen;
+
+    QSnmpSession::EngineIdCheck fn() {
+        return [this](const QByteArray & engineId) {
+            seen.append(engineId);
+            if (pinned.isEmpty())
+                pinned = engineId;
+            return engineId == pinned ? QSnmpSession::EngineIdDecision::Allow : QSnmpSession::EngineIdDecision::Refuse;
+        };
+    }
+};
+
+// An engine ID check that records what it was asked and answers `decision`.
+struct RecordingCheck {
+    QSnmpSession::EngineIdDecision decision = QSnmpSession::EngineIdDecision::Allow;
+    QList<QByteArray> seen;
+
+    QSnmpSession::EngineIdCheck fn() {
+        return [this](const QByteArray & engineId) {
+            seen.append(engineId);
+            return decision;
+        };
+    }
+};
 
 } // namespace
 
@@ -984,6 +1215,348 @@ private slots:
         QCOMPARE(n->trapOid, oid("1.3.6.1.6.3.1.1.5.1"));
         QCOMPARE(traps.malformedCount(), quint64(1));
         QCOMPARE(traps.ignoredCount(), quint64(1));
+    }
+
+    // ---- v3 engine ID: accessor and check (against QSnmpAgent) ------
+
+    void v3EngineInfoShowsAgentEngine() {
+        LocalAgent agent;
+        QSnmpSession session(v3ConfigFor(agent.endpoint()));
+        QVERIFY(session.engineId().isEmpty());
+        QCOMPARE(session.engineInfo(), QSnmpEngineInfo{});
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->first().value.octetString(), std::optional<QByteArray>("qsnmp agent"));
+
+        QVERIFY(!agent.engineId().isEmpty());
+        QCOMPARE(session.engineId(), agent.engineId());
+        const QSnmpEngineInfo info = session.engineInfo();
+        QVERIFY(info.discovered);
+        QVERIFY(info.timeSynced);
+        QCOMPARE(info.engineId, agent.engineId());
+        QCOMPARE(info.boots, qint32(agent.boots()));
+        QVERIFY(info.time >= 0);
+        QVERIFY(qAbs(info.time - agent.agent().engineIdentity()->engineTime()) <= 2);
+    }
+
+    void v3EngineIdCheckAllowLetsRequestsThrough() {
+        LocalAgent agent;
+        QSnmpSession session(v3ConfigFor(agent.endpoint()));
+        RecordingCheck check;
+        session.setEngineIdCheck(check.fn());
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(check.seen, QList<QByteArray>{agent.engineId()});
+        QCOMPARE(session.engineId(), agent.engineId());
+
+        // Discovery is cached: no second check while the engine stays.
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        QCOMPARE(check.seen.size(), 1);
+    }
+
+    void v3EngineIdCheckRefusalSendsNothingAuthenticated() {
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        RecordingCheck check{QSnmpSession::EngineIdDecision::Refuse, {}};
+        session.setEngineIdCheck(check.fn());
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(r.error().refusedEngineId(), agent.engineId());
+        QVERIFY(!r.error().isTimeout());
+        QVERIFY(!r.error().usmStat().has_value());
+        QCOMPARE(check.seen, QList<QByteArray>{agent.engineId()});
+
+        // On the wire: the discovery probe and nothing else. The agent saw
+        // that one datagram and answered it with the discovery Report; no
+        // authenticated message reached it (no digest checked, no clock
+        // Report, no response served).
+        QCOMPARE(wire.sentCount(), 1);
+        QCOMPARE(wire.probesSent(), 1);
+        QCOMPARE(wire.authenticatedSent(), 0);
+        QCOMPARE(agent.stats().received, quint64(1));
+        QCOMPARE(agent.stats().usmStat(usm::UsmStat::UnknownEngineIds), quint32(1));
+        QCOMPARE(agent.stats().usmStat(usm::UsmStat::WrongDigests), quint32(0));
+        QCOMPARE(agent.stats().usmStat(usm::UsmStat::NotInTimeWindows), quint32(0));
+        QCOMPARE(agent.stats().responded, quint64(1)); // the Report
+
+        // The refused engine is not kept: the next request discovers and
+        // asks again.
+        QVERIFY(session.engineId().isEmpty());
+        QVERIFY(!session.engineInfo().discovered);
+        const auto again = waitFor(session.get({sysDescr0}));
+        QVERIFY(!again.has_value());
+        QCOMPARE(again.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(check.seen.size(), 2);
+        QCOMPARE(wire.probesSent(), 2);
+        QCOMPARE(wire.authenticatedSent(), 0);
+
+        // Once the check allows, the same session goes through.
+        check.decision = QSnmpSession::EngineIdDecision::Allow;
+        const auto allowed = waitFor(session.get({sysDescr0}));
+        QVERIFY2(allowed.has_value(), qPrintable(allowed ? QString() : allowed.error().text()));
+        QCOMPARE(check.seen.size(), 3);
+        QCOMPARE(wire.probesSent(), 3);
+        QVERIFY(wire.authenticatedSent() >= 2); // time sync + the request
+    }
+
+    void v3EngineIdCheckRefusalFailsConcurrentRequests() {
+        // getAll runs its chunks concurrently: every chunk needs the
+        // engine, and none may send an authenticated message.
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        RecordingCheck check{QSnmpSession::EngineIdDecision::Refuse, {}};
+        session.setEngineIdCheck(check.fn());
+
+        const auto r = waitFor(session.getAll({sysDescr0, sysUpTime0, sysDescr0}, {.maxPerRequest = 1}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QVERIFY(!check.seen.isEmpty());
+        QCOMPARE(wire.authenticatedSent(), 0);
+        QCOMPARE(wire.sentCount(), wire.probesSent());
+        QVERIFY(session.engineId().isEmpty());
+    }
+
+    void v3EngineIdCheckRefusesChangedEngine() {
+        // Trust on first use: pin the first engine ID, refuse any other.
+        LocalAgent agent; // ephemeral identity: a restart changes the engine ID
+        RecordingRelay wire(agent.endpoint());
+        PinningCheck pin;
+
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        session.setEngineIdCheck(pin.fn());
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        const QByteArray first = agent.engineId();
+        QCOMPARE(pin.pinned, first);
+
+        QVERIFY(agent.restart());
+        const QByteArray second = agent.engineId();
+        QVERIFY(second != first);
+
+        // Same session, same address: the cached engine is gone, the agent
+        // answers usmStatsUnknownEngineIDs, the session rediscovers, and
+        // the check sees (and refuses) the new engine ID.
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(r.error().refusedEngineId(), second);
+        QCOMPARE(pin.seen, (QList<QByteArray>{first, second}));
+        QVERIFY(session.engineId().isEmpty());
+
+        // A fresh session against the same address refuses it too.
+        QSnmpSession fresh(v3ConfigFor(wire.endpoint()));
+        fresh.setEngineIdCheck(pin.fn());
+        const auto r2 = waitFor(fresh.get({sysDescr0}));
+        QVERIFY(!r2.has_value());
+        QCOMPARE(r2.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(pin.seen, (QList<QByteArray>{first, second, second}));
+
+        // Nothing authenticated was ever addressed to the new engine.
+        QCOMPARE(wire.authenticatedSent(second), 0);
+        QCOMPARE(agent.stats().usmStat(usm::UsmStat::WrongDigests), quint32(0));
+    }
+
+    void v3ResyncAfterRebootKeepsAllowedEngine() {
+        // A reboot that keeps the identity bumps boots: the session resyncs
+        // on the signed notInTimeWindows Report. That is not a discovery,
+        // so the check is not asked again.
+        LocalAgent agent(/*persistIdentity=*/true);
+        QSnmpSession session(v3ConfigFor(agent.endpoint()));
+        RecordingCheck check;
+        session.setEngineIdCheck(check.fn());
+
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        const QByteArray engineId = agent.engineId();
+        QCOMPARE(session.engineInfo().boots, qint32(1));
+
+        QVERIFY(agent.restart());
+        QCOMPARE(agent.engineId(), engineId);
+        QCOMPARE(agent.boots(), quint32(2));
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(session.engineInfo().boots, qint32(2));
+        QCOMPARE(session.engineId(), engineId);
+        QCOMPARE(check.seen, QList<QByteArray>{engineId});
+    }
+
+    // ---- Reports from another engine (the engine changed under the session)
+
+    void v3ForeignEngineReportRefusedByPin_data() {
+        QTest::addColumn<int>("stat");
+        // pysnmp's answer for a message addressed to an engine ID it no
+        // longer has; and a counter the response filter admits only
+        // because the engine ID differs.
+        QTest::newRow("unknownUserNames") << int(usm::UsmStat::UnknownUserNames);
+        QTest::newRow("wrongDigests") << int(usm::UsmStat::WrongDigests);
+    }
+
+    void v3ForeignEngineReportRefusedByPin() {
+        QFETCH(int, stat);
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        PinningCheck pin;
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        session.setEngineIdCheck(pin.fn());
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        const QByteArray first = agent.engineId();
+
+        QVERIFY(agent.restart());
+        const QByteArray second = agent.engineId();
+        QVERIFY(second != first);
+        // Messages for the old engine get a Report naming the new one.
+        wire.setInterceptor([first, second, stat](const QByteArray & d) -> std::optional<QByteArray> {
+            const auto msg = authenticatedMessage(d);
+            if (!msg || msg->usm.engineId != first)
+                return std::nullopt;
+            return usmReport(*msg, static_cast<usm::UsmStat>(stat), second);
+        });
+        const qsizetype probesBefore = wire.probesSent();
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(r.error().refusedEngineId(), second);
+        QCOMPARE(pin.seen, (QList<QByteArray>{first, second}));
+        QCOMPARE(wire.intercepted(), 1);
+        QCOMPARE(wire.probesSent(), probesBefore + 1); // the rediscovery
+        QCOMPARE(wire.authenticatedSent(second), 0);
+        QVERIFY(session.engineId().isEmpty());
+    }
+
+    void v3ForeignEngineReportAllowedRediscovers() {
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        RecordingCheck check;
+        session.setEngineIdCheck(check.fn());
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        const QByteArray first = agent.engineId();
+
+        QVERIFY(agent.restart());
+        const QByteArray second = agent.engineId();
+        wire.setInterceptor([first, second](const QByteArray & d) -> std::optional<QByteArray> {
+            const auto msg = authenticatedMessage(d);
+            if (!msg || msg->usm.engineId != first)
+                return std::nullopt;
+            return usmReport(*msg, usm::UsmStat::UnknownUserNames, second);
+        });
+        const qsizetype probesBefore = wire.probesSent();
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(r->first().value.octetString(), std::optional<QByteArray>("qsnmp agent"));
+        QCOMPARE(check.seen, (QList<QByteArray>{first, second}));
+        QCOMPARE(session.engineId(), second);
+        QCOMPARE(wire.intercepted(), 1);
+        QCOMPARE(wire.probesSent(), probesBefore + 1);
+    }
+
+    void v3SameEngineReportKeepsCurrentHandling() {
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        RecordingCheck check;
+        session.setEngineIdCheck(check.fn());
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        const QByteArray engineId = agent.engineId();
+
+        auto stat = usm::UsmStat::UnknownUserNames;
+        wire.setInterceptor([engineId, &stat](const QByteArray & d) -> std::optional<QByteArray> {
+            const auto msg = authenticatedMessage(d);
+            if (!msg || isTimeSync(*msg))
+                return std::nullopt;
+            return usmReport(*msg, stat, engineId);
+        });
+
+        // An identity-level Report from the same engine: a security error,
+        // no rediscovery.
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Security);
+        QCOMPARE(r.error().usmStat(), std::optional<usm::UsmStat>(usm::UsmStat::UnknownUserNames));
+        QCOMPARE(wire.probesSent(), 1);
+        QCOMPARE(check.seen.size(), 1);
+        QCOMPARE(session.engineId(), engineId);
+
+        // An unauthenticated wrongDigests Report from the same engine is
+        // still dropped by the response filter: the request times out.
+        stat = usm::UsmStat::WrongDigests;
+        const quint64 filteredBefore = session.transport().stats().droppedFiltered;
+        const auto t = waitFor(session.get({sysDescr0}));
+        QVERIFY(!t.has_value());
+        QVERIFY(t.error().isTimeout());
+        QVERIFY(session.transport().stats().droppedFiltered > filteredBefore);
+        QCOMPARE(wire.probesSent(), 1);
+        QCOMPARE(check.seen.size(), 1);
+    }
+
+    void v3AlternatingEnginesGiveUp_data() {
+        QTest::addColumn<bool>("interceptSync");
+        QTest::addColumn<int>("probes");
+        // The request after rediscovery meets the old engine again: the
+        // request's single rediscovery is spent.
+        QTest::newRow("request") << false << 1;
+        // The time sync after rediscovery meets the old engine: the sync's
+        // single restart is spent.
+        QTest::newRow("timeSync") << true << 2;
+    }
+
+    void v3AlternatingEnginesGiveUp() {
+        QFETCH(bool, interceptSync);
+        QFETCH(int, probes);
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        RecordingCheck check;
+        session.setEngineIdCheck(check.fn());
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        const QByteArray first = agent.engineId();
+
+        QVERIFY(agent.restart());
+        const QByteArray second = agent.engineId();
+        // Each intercepted message gets a Report from the engine it was not
+        // addressed to: two engines answering in turn.
+        wire.setInterceptor([first, second, interceptSync](const QByteArray & d) -> std::optional<QByteArray> {
+            const auto msg = authenticatedMessage(d);
+            if (!msg || isTimeSync(*msg) != interceptSync)
+                return std::nullopt;
+            return usmReport(*msg, usm::UsmStat::UnknownUserNames, msg->usm.engineId == first ? second : first);
+        });
+        const qsizetype probesBefore = wire.probesSent();
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch); // neither Security nor EngineIdRefused
+        QCOMPARE(wire.probesSent(), probesBefore + probes);
+        QCOMPARE(check.seen.size(), 1 + probes);
+        QCOMPARE(wire.intercepted(), 2);
+    }
+
+    void engineIdCheckIgnoredOnV1AndV2c() {
+        LocalAgent agent;
+        for (const Version version : {Version::V1, Version::V2c}) {
+            QSnmpSessionConfig cfg;
+            cfg.target = agent.endpoint();
+            cfg.version = version;
+            cfg.bindAddress = QHostAddress::LocalHost;
+            cfg.retry = {300ms, 1};
+            QSnmpSession session(cfg);
+            RecordingCheck check{QSnmpSession::EngineIdDecision::Refuse, {}};
+            session.setEngineIdCheck(check.fn());
+
+            const auto r = waitFor(session.get({sysDescr0}));
+            QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+            QCOMPARE(r->first().value.octetString(), std::optional<QByteArray>("qsnmp agent"));
+            QVERIFY(check.seen.isEmpty());
+            QVERIFY(session.engineId().isEmpty());
+            QCOMPARE(session.engineInfo(), QSnmpEngineInfo{});
+        }
     }
 
     // ---- cancellation ------------------------------------------------
