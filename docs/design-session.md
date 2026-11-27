@@ -17,6 +17,8 @@ via QTask's `.then()`/`.toFuture()`.
 | `Decode`     | request would not encode / response would not decode | `qsnmp::Error` (BER or semantic) |
 | `AgentError` | Response with `error-status != noError`            | `ErrorStatus`, 1-based `errorIndex` [CC-4], `errorOid()` resolved against the request |
 | `Mismatch`   | decoded fine, but not a valid response (wrong PDU type, version, community, request-id echo) | text |
+| `Security`   | v3: USM Report (wrong digest, unknown user, ...) or local credential problem | `usmStat()` for Reports |
+| `EngineIdRefused` | v3: the engine ID check refused the engine discovery found; nothing authenticated was sent to it | `refusedEngineId()` |
 
 Deliberate choices:
 - **v2c exceptions are not errors.** `noSuchObject` / `noSuchInstance` /
@@ -152,7 +154,8 @@ Request flow (RFC 3414 §3.2, non-authoritative):
    snmpEngineID. Keys localize now. The Report's boots/time are
    **deliberately not adopted** — it is unauthenticated, and a spoofed
    clock would poison the timeline (§3.2.7b updates only from authentic
-   messages).
+   messages). The engine ID check (below) runs on the Report's engine ID
+   first; keys localize only once it allows.
 2. **Time sync** (§2.3, auth levels only): signed request with
    boots/time = 0 → the engine's **signed** `usmStatsNotInTimeWindows`
    Report (verified by the response filter) carries the real clock.
@@ -161,17 +164,72 @@ Request flow (RFC 3414 §3.2, non-authoritative):
    `ResponseFilter` is the v3 authenticity gate: it accepts datagrams that
    verify with the session key, plus the unauthenticated identity-level
    Reports an engine *cannot* sign (UnknownEngineIDs, UnknownUserNames,
-   UnsupportedSecLevels); forged noAuthNoPriv "Responses" are dropped
-   without consuming the request — same defense as the community filter.
-4. **Report handling**: `usmStatsNotInTimeWindows` → adopt the (verified)
-   clock and retry once; `usmStatsUnknownEngineIDs` → rediscover once
-   (engine identity changed, e.g. replaced hardware); anything else (or a
-   second occurrence) → typed `Kind::Security` error carrying the
-   `usm::UsmStat`. Verified responses keep the timeline fresh (§3.2.7b).
+   UnsupportedSecLevels), plus any unauthenticated usmStats Report that
+   carries another engine ID than the one the message went to (the cue
+   that a different engine answers now; a forger gains nothing over a
+   forged UnknownEngineIDs Report, since it only triggers a checked
+   rediscovery); forged noAuthNoPriv "Responses" and same-engine Reports
+   the engine could have signed are dropped without consuming the request
+   — same defense as the community filter.
+4. **Report handling**: a usmStats Report whose engine ID differs from
+   the one the request was sent to, whatever its counter → the engine
+   changed (agents differ: RFC 3414 §3.2 step 3 says
+   `usmStatsUnknownEngineIDs`, pysnmp reports `usmStatsUnknownUserNames`,
+   others may report `usmStatsWrongDigests`): reset, rediscover (which
+   runs the engine ID check) and retry once. Nothing from that
+   unauthenticated Report is adopted; the probe's answer is the evidence.
+   Same-engine Reports as before: `usmStatsNotInTimeWindows` → adopt the
+   (verified) clock and retry once; `usmStatsUnknownEngineIDs` →
+   rediscover once; anything else (or a second occurrence) → typed
+   `Kind::Security` error carrying the `usm::UsmStat`. The rediscovery is
+   bounded — one per request, and the time-sync exchange restarts from
+   discovery at most once — so two engines answering in turn end in a
+   `Kind::Mismatch` error rather than a loop (and rather than `Security`,
+   which a caller would read as a credential problem). Verified responses
+   keep the timeline fresh (§3.2.7b).
 
 Credential validation (`QSnmpV3User::validate`) fails fast — including
 authPriv requested on a build without `QSNMP_WITH_PRIVACY` — before any
 datagram is sent.
+
+### Engine ID accessor and check
+
+`engineId()` returns the discovered authoritative engine ID (empty before
+discovery, after a refusal, and on v1/v2c sessions); `engineInfo()` is a
+`QSnmpEngineInfo` snapshot adding `discovered`, `timeSynced`, `boots` and
+the extrapolated engine `time`.
+
+`setEngineIdCheck(EngineIdCheck)` installs a synchronous
+`EngineIdDecision(const QByteArray & engineId)` callback — the hook for
+pinning a device's engine ID (trust on first use). The threat: whoever
+answers discovery chooses the engine ID the session localizes its keys to,
+so an impostor at the device's address would otherwise receive messages
+authenticated (and possibly encrypted) under keys bound to an engine ID
+it picked, material for an offline password attack.
+
+- **Where it runs**: in the discovery step, after the Report is validated
+  (a Report carrying a non-empty engine ID) and before the engine ID is
+  stored, before any key is localized to it, and before the time-sync or
+  request message is built. Up to that point the only datagram sent is
+  the noAuthNoPriv probe, which carries no key material.
+- **When**: once per discovery — the first request, every rediscovery
+  after `usmStatsUnknownEngineIDs` or a Report from another engine ID (the
+  answers an engine with a new identity gives to a message for the old
+  one), and the request after a refusal. Concurrent first requests (getAll chunks, walkTable columns)
+  each discover and are each checked. A `usmStatsNotInTimeWindows` resync
+  (reboot with the same identity) is not a discovery: that Report is
+  signed with the key localized to the allowed engine ID, so it cannot
+  come from another engine.
+- **Refusal**: the request fails with `Kind::EngineIdRefused` carrying
+  the refused ID (distinct from `Security`, so "the device's identity
+  changed" is not confused with "wrong credentials"); the engine state is
+  reset, so nothing about the refused engine is reused and the next
+  request discovers and checks again. A request suspended in the
+  time-sync exchange when another request resets the engine state starts
+  over (rediscovery, check) instead of finishing against the dropped
+  engine.
+- No check (the default) allows every engine; v1/v2c sessions never call
+  it.
 
 ### Authoritative engine identity (`qsnmp/engineidentity.hpp`)
 
@@ -227,3 +285,24 @@ retransmit-to-timeout + v1 rejection, trap listener for v1
 (generic + enterprise-specific mapping) and v2c traps, end-to-end inform
 ack (session ↔ listener), malformed/foreign skipping, and prompt
 mid-walk cancellation.
+
+The v3 engine ID tests run against the library's own `QSnmpAgent`, with a
+recording UDP relay in between where the wire matters: `engineInfo()`
+matching the agent's identity, boots and clock; an allowing check called
+once and cached; a refusing check failing with `EngineIdRefused` while the
+wire shows only the discovery probe (no authenticated datagram; the agent
+received one datagram and served nothing), then rediscovering and
+re-checking on the next request; concurrent getAll chunks all refused with
+no authenticated datagram; a trust-on-first-use pin refusing the new
+engine ID after an agent restart, on the same session and on a fresh one,
+with nothing authenticated ever addressed to the new engine; a
+persisted-identity reboot resyncing without a second check; v1/v2c
+sessions never calling the check. Reports from another engine are produced
+by the relay answering for the restarted agent the way pysnmp does: an
+unauthenticated `usmStatsUnknownUserNames` (and `usmStatsWrongDigests`)
+Report naming the new engine — a pin refuses it with nothing authenticated
+reaching the new engine, an allowing check rediscovers and the request
+succeeds; same-engine Reports keep their handling (security error;
+unauthenticated wrongDigests still filtered); and two engines answering in
+turn, at the request and at the time sync, end in `Mismatch` after the
+bounded rediscovery.

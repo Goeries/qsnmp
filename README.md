@@ -82,8 +82,9 @@ Setting `v3User` switches the session to SNMPv3/USM — same verbs, same
 walk, same informs. Engine discovery, timeliness synchronization, signing,
 verification and (with `QSNMP_WITH_PRIVACY`) encryption are automatic, as
 is the once-per-incident recovery for `usmStatsNotInTimeWindows` (resync)
-and `usmStatsUnknownEngineIDs` (rediscovery); other USM Reports surface as
-typed `Kind::Security` errors carrying the `usm::UsmStat`.
+and for a changed engine — `usmStatsUnknownEngineIDs`, or any usmStats
+Report carrying another engine ID (rediscovery); other USM Reports surface
+as typed `Kind::Security` errors carrying the `usm::UsmStat`.
 
 ```cpp
 qsnmp::QSnmpSession session({
@@ -101,6 +102,32 @@ qsnmp::QSnmpSession session({
 // first use; responses that fail MAC verification are discarded without
 // consuming the request, like everything else unauthentic.
 ```
+
+`session.engineId()` returns the agent's authoritative engine ID once
+discovery has run (empty before, and on v1/v2c sessions);
+`session.engineInfo()` adds the discovery and timeliness state (boots,
+extrapolated engine time). `setEngineIdCheck()` lets the caller veto an
+engine before any authenticated message goes to it — for example trust on
+first use, pinning the engine ID per device:
+
+```cpp
+session.setEngineIdCheck([pinned](const QByteArray & engineId) {
+    return pinned.isEmpty() || engineId == pinned ? qsnmp::QSnmpSession::EngineIdDecision::Allow
+                                                  : qsnmp::QSnmpSession::EngineIdDecision::Refuse;
+});
+```
+
+The check runs once per discovery (and again on each rediscovery: when
+the agent reports `usmStatsUnknownEngineIDs`, or answers with a Report
+carrying another engine ID whatever its counter — pysnmp, for one, reports
+`usmStatsUnknownUserNames` for a message addressed to an engine ID it no
+longer has), right after the unauthenticated discovery Report and before
+any key is localized to the engine ID; until then the only datagram sent
+is the noAuthNoPriv probe. A refusal fails the request with
+`Kind::EngineIdRefused` (the engine ID is in `refusedEngineId()`) and the
+session forgets the engine, so the next request discovers and checks
+again. Rediscovery is bounded per request: an engine that keeps changing
+fails the request with `Kind::Mismatch`, never `Kind::Security`.
 
 ### Receiving traps and informs: QSnmpTrapListener
 
@@ -136,6 +163,11 @@ Failures are values, never exceptions. Every operation resolves to
   and the failing OID resolved against the request
 - **Mismatch** — well-formed but not a valid response (wrong PDU type,
   version, request-id echo)
+- **Security** — v3: a USM Report (wrong digest, unknown user, ...) with
+  its `usmStat()`, or a local credential problem
+- **EngineIdRefused** — v3: the session's engine ID check refused the
+  engine discovery found (`refusedEngineId()`); nothing authenticated was
+  sent to it
 
 v2c per-varbind exceptions (`noSuchObject`, `noSuchInstance`,
 `endOfMibView`) are **not errors** — they stay in the returned varbinds and
