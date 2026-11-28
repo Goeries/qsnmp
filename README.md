@@ -5,7 +5,7 @@
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](https://en.cppreference.com/w/cpp/23)
 ![Qt6](https://img.shields.io/badge/Qt-6-41cd52.svg)
 
-> **Status: v0.2.1.** The Manager surface — the `QSnmpSession` verbs,
+> **Status: v0.3.0.** The Manager surface — the `QSnmpSession` verbs,
 > `Value`, `Oid` and `QSnmpError` — is stable as of the first tagged
 > release; while the project is pre-1.0, breaking changes to it bump the
 > minor version. The Agent (v1/v2c/v3) works and is tested (unit + pysnmp
@@ -347,7 +347,7 @@ onto the path and linking Qt.
 
 ```sh
 git submodule add https://github.com/Goeries/qsnmp.git external/qsnmp
-git -C external/qsnmp checkout v0.2.1           # pin a release
+git -C external/qsnmp checkout v0.3.0           # pin a release
 git -C external/qsnmp submodule update --init   # pulls asn1 + qtcoroutine
 ```
 
@@ -362,7 +362,7 @@ target_link_libraries(myapp PRIVATE qsnmp::qsnmp)
 include(FetchContent)
 FetchContent_Declare(qsnmp
     GIT_REPOSITORY https://github.com/Goeries/qsnmp.git
-    GIT_TAG v0.2.1
+    GIT_TAG v0.3.0
     GIT_SUBMODULES_RECURSE ON
 )
 FetchContent_MakeAvailable(qsnmp)
