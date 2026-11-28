@@ -1719,6 +1719,35 @@ private slots:
         QCOMPARE(wire.intercepted(), 2);
     }
 
+    void v3EngineChangesAreBoundedPerRequest() {
+        // Worst case on a fresh session: the time sync and the request both
+        // keep meeting Reports from another engine. Every other time-sync
+        // message and every request get one; the probes reach the agent.
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        RecordingCheck check;
+        session.setEngineIdCheck(check.fn());
+        const QByteArray other = QByteArrayLiteral("\x80\x00\x7e\xd9\x05other-engine");
+        int syncs = 0;
+        wire.setInterceptor([other, &syncs](const QByteArray & d) -> std::optional<QByteArray> {
+            const auto msg = authenticatedMessage(d);
+            if (!msg || (isTimeSync(*msg) && ++syncs % 2 == 0))
+                return std::nullopt;
+            return usmReport(*msg, usm::UsmStat::UnknownUserNames, other);
+        });
+
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::Mismatch);
+        // One restart of the time sync and one rediscovery for the request:
+        // three discoveries and three checks in all, then the request gives up.
+        QCOMPARE(wire.probesSent(), 3);
+        QCOMPARE(check.seen, (QList<QByteArray>{agent.engineId(), agent.engineId(), agent.engineId()}));
+        QCOMPARE(wire.intercepted(), 3);
+        QCOMPARE(wire.authenticatedSent(other), 0);
+    }
+
     void engineIdCheckIgnoredOnV1AndV2c() {
         LocalAgent agent;
         for (const Version version : {Version::V1, Version::V2c}) {

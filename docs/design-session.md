@@ -181,11 +181,14 @@ Request flow (RFC 3414 §3.2, non-authoritative):
    Same-engine Reports as before: `usmStatsNotInTimeWindows` → adopt the
    (verified) clock and retry once; `usmStatsUnknownEngineIDs` →
    rediscover once; anything else (or a second occurrence) → typed
-   `Kind::Security` error carrying the `usm::UsmStat`. The rediscovery is
-   bounded — one per request, and the time-sync exchange restarts from
-   discovery at most once — so two engines answering in turn end in a
-   `Kind::Mismatch` error rather than a loop (and rather than `Security`,
-   which a caller would read as a credential problem). Verified responses
+   `Kind::Security` error carrying the `usm::UsmStat`. Engine changes are
+   bounded per request: one rediscovery prompted by a Report, and one
+   restart of the time-sync exchange from discovery (the restart budget
+   belongs to the request, not to each pass through the sync step). That
+   is at most three discoveries, and three engine ID checks, per request,
+   the first discovery included; two engines answering in turn then end
+   in a `Kind::Mismatch` error rather than a loop (and rather than
+   `Security`, which a caller would read as a credential problem). Verified responses
    keep the timeline fresh (§3.2.7b).
 
 Credential validation (`QSnmpV3User::validate`) fails fast — including

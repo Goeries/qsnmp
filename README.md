@@ -127,8 +127,10 @@ is the noAuthNoPriv probe. A refusal fails the request with
 `Kind::EngineIdRefused` (the engine ID is in `refusedEngineId()`) and the
 session forgets the engine, so the next request discovers and checks
 again. Installing or replacing the check also drops the discovered
-engine, so a check set after the first request still sees it. Rediscovery is bounded per request: an engine that keeps changing
-fails the request with `Kind::Mismatch`, never `Kind::Security`.
+engine, so a check set after the first request still sees it.
+Rediscovery is bounded per request — at most three discoveries and
+checks, the first included: an engine that keeps changing fails the
+request with `Kind::Mismatch`, never `Kind::Security`.
 
 ### Receiving traps and informs: QSnmpTrapListener
 

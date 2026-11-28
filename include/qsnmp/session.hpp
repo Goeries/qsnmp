@@ -594,8 +594,9 @@ public:
     // agent answers with usmStatsUnknownEngineIDs or with any usmStats
     // Report carrying another engine ID (how an engine with a new identity
     // answers a message for the old one; agents differ in the counter), and
-    // after a refusal. Rediscovery is bounded per request: if the engine
-    // keeps changing, the request fails with Kind::Mismatch.
+    // after a refusal. Rediscovery is bounded per request (at most three
+    // discoveries and checks, the first included): if the engine keeps
+    // changing, the request fails with Kind::Mismatch.
     //
     // The check is stored once and called in place, so state it keeps in
     // itself (a mutable lambda's captures, a functor's members) persists
@@ -945,12 +946,14 @@ private:
     // Engine discovery (RFC 3414 §4), the engine ID check, and timeliness
     // sync (§2.3). Cached; cheap on every request after the first.
     //
-    // The sync exchange starts over once from discovery when its reply is a
+    // The sync exchange starts over from discovery when its reply is a
     // Report from another engine, or when another request on this session
     // reset the engine state meanwhile (a refusal or a rediscovery) — rather
-    // than finishing against an engine the session has dropped. `restarted`
-    // bounds that to one restart, so engines answering in turn cannot loop.
-    QtCoroutine::QTask<SnmpResult<void>> ensureEngine(std::stop_token st, bool restarted = false) {
+    // than finishing against an engine the session has dropped.
+    // `syncRestarted` belongs to the calling request (requestV3) and allows
+    // one such restart per request, however often the request comes back
+    // here, so engines answering in turn cannot loop.
+    QtCoroutine::QTask<SnmpResult<void>> ensureEngine(std::stop_token st, bool & syncRestarted) {
         const QSnmpV3User & user = *m_config.v3User;
 
         if (!m_engine.discovered) {
@@ -1046,18 +1049,20 @@ private:
                 if (fromAnotherEngine(*resp, stat, syncedId)) {
                     if (engineIs(syncedId))
                         m_engine.reset();
-                    if (restarted)
+                    if (syncRestarted)
                         co_return std::unexpected(engineChangedAgain(resp->usm.engineId));
-                    co_return co_await ensureEngine(st, true); // rediscover, which runs the check
+                    syncRestarted = true;
+                    co_return co_await ensureEngine(st, syncRestarted); // rediscover, which runs the check
                 }
                 if (stat != usm::UsmStat::NotInTimeWindows)
                     co_return std::unexpected(reportError(stat));
             }
             if (!engineIs(syncedId)) {
                 // The engine was dropped meanwhile: start over.
-                if (restarted)
+                if (syncRestarted)
                     co_return std::unexpected(engineChangedAgain());
-                co_return co_await ensureEngine(st, true);
+                syncRestarted = true;
+                co_return co_await ensureEngine(st, syncRestarted);
             }
             m_engine.boots = resp->usm.engineBoots;
             m_engine.timeBase = resp->usm.engineTime;
@@ -1094,6 +1099,11 @@ private:
     // verify the reply, map Reports — with one automatic recovery for
     // NotInTimeWindows (resync) and one rediscovery, per RFC 3414 §3.2
     // step 7, for UnknownEngineIDs or a Report from another engine.
+    //
+    // Engine changes are bounded per request: one rediscovery here and one
+    // restart of the time sync (ensureEngine), so at most three discoveries
+    // and three engine ID checks, the first discovery included, before the
+    // request fails with Kind::Mismatch.
     QtCoroutine::QTask<SnmpResult<QList<VarBind>>> requestV3(Pdu pdu, std::stop_token st) {
         const QSnmpV3User & user = *m_config.v3User;
         if (auto bad = user.validate())
@@ -1101,8 +1111,9 @@ private:
 
         bool resynced = false;
         bool rediscovered = false;
+        bool syncRestarted = false;
         for (;;) {
-            if (auto engine = co_await ensureEngine(st); !engine)
+            if (auto engine = co_await ensureEngine(st, syncRestarted); !engine)
                 co_return std::unexpected(engine.error());
 
             V3Message msg;
