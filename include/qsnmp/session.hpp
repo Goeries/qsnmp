@@ -846,6 +846,13 @@ private:
         return m_config.v3User->securityLevel;
     }
 
+    // Whether the engine state still describes `engineId`. Another request
+    // may drop or replace the engine while a reply is outstanding; a reply
+    // is applied (clock, size limit, reset) only to the engine it came from.
+    [[nodiscard]] bool engineIs(const QByteArray & engineId) const {
+        return m_engine.discovered && m_engine.engineId == engineId;
+    }
+
     // Response filter for authenticated exchanges: accept what verifies
     // with our key, plus the unauthenticated identity-level Reports an
     // engine CANNOT sign (it has no user context yet), plus any
@@ -1037,7 +1044,7 @@ private:
                 const auto stat = rsp->pdu.varbinds.isEmpty() ? std::optional<usm::UsmStat>{}
                                                               : usm::usmStatFromOid(rsp->pdu.varbinds.first().oid);
                 if (fromAnotherEngine(*resp, stat, syncedId)) {
-                    if (m_engine.engineId == syncedId)
+                    if (engineIs(syncedId))
                         m_engine.reset();
                     if (restarted)
                         co_return std::unexpected(engineChangedAgain(resp->usm.engineId));
@@ -1046,7 +1053,7 @@ private:
                 if (stat != usm::UsmStat::NotInTimeWindows)
                     co_return std::unexpected(reportError(stat));
             }
-            if (!m_engine.discovered || m_engine.engineId != syncedId) {
+            if (!engineIs(syncedId)) {
                 // The engine was dropped meanwhile: start over.
                 if (restarted)
                     co_return std::unexpected(engineChangedAgain());
@@ -1140,18 +1147,23 @@ private:
                     // engine ID is not used; the probe's answer is.
                     if (rediscovered)
                         co_return std::unexpected(engineChangedAgain(resp->usm.engineId));
-                    if (m_engine.engineId == sentTo)
+                    if (engineIs(sentTo))
                         m_engine.reset();
                     rediscovered = true;
                     continue;
                 }
                 if (stat == usm::UsmStat::NotInTimeWindows && !resynced) {
                     // Signed Report (the filter verified it): adopt the
-                    // engine's clock and retry once.
-                    m_engine.boots = resp->usm.engineBoots;
-                    m_engine.timeBase = resp->usm.engineTime;
-                    m_engine.sinceSync.start();
-                    m_engine.timeSynced = true;
+                    // engine's clock and retry once — into that engine's
+                    // state only. If another request dropped or replaced
+                    // the engine meanwhile, the retry runs against the
+                    // current state instead (as the time-sync step does).
+                    if (engineIs(sentTo)) {
+                        m_engine.boots = resp->usm.engineBoots;
+                        m_engine.timeBase = resp->usm.engineTime;
+                        m_engine.sinceSync.start();
+                        m_engine.timeSynced = true;
+                    }
                     resynced = true;
                     continue;
                 }
@@ -1159,7 +1171,8 @@ private:
                     // Engine restarted with a new identity (or another
                     // engine answers at this address): rediscover, which
                     // runs the engine ID check again.
-                    m_engine.reset();
+                    if (engineIs(sentTo))
+                        m_engine.reset();
                     rediscovered = true;
                     continue;
                 }
@@ -1175,10 +1188,13 @@ private:
                                              .arg(sp->pdu.requestId)
                                              .arg(pdu.requestId)));
 
-            // Verified responses keep our view of the engine fresh.
-            if (user.securityLevel != SecurityLevel::NoAuthNoPriv)
-                m_engine.updateTimeline(resp->usm);
-            m_engine.peerMaxMsgSize = std::min<qint64>(maxDatagramSize, resp->msgMaxSize);
+            // Verified responses keep our view of the engine fresh — the
+            // view of the engine that answered, if the session still has it.
+            if (engineIs(sentTo)) {
+                if (user.securityLevel != SecurityLevel::NoAuthNoPriv)
+                    m_engine.updateTimeline(resp->usm);
+                m_engine.peerMaxMsgSize = std::min<qint64>(maxDatagramSize, resp->msgMaxSize);
+            }
 
             Pdu response = sp->pdu;
             co_return takeResult(response, pdu);

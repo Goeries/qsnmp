@@ -227,7 +227,10 @@ it picked, material for an offline password attack.
   request discovers and checks again. A request suspended in the
   time-sync exchange when another request resets the engine state starts
   over (rediscovery, check) instead of finishing against the dropped
-  engine.
+  engine. Likewise a reply's clock — a notInTimeWindows resync, or the
+  timeline update on a Response — and its size limit are applied only if
+  the engine state still describes the engine the request went to;
+  otherwise the request carries on against the current state.
 - **Installing or replacing the check** (or clearing it) drops the
   discovered engine, so the next request rediscovers and the check now in
   place sees it; a check installed after the first request is never

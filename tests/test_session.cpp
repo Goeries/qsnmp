@@ -201,7 +201,8 @@ private:
 class RecordingRelay {
 public:
     // Returns the reply for a datagram from the session, or nullopt to
-    // forward it to the agent. Intercepted datagrams are recorded too.
+    // forward it to the agent; an empty reply holds the datagram (neither
+    // answered nor forwarded). Intercepted datagrams are recorded too.
     using Interceptor = std::function<std::optional<QByteArray>(const QByteArray & datagram)>;
 
     explicit RecordingRelay(Endpoint upstream)
@@ -217,7 +218,8 @@ public:
                 if (m_interceptor) {
                     if (const auto reply = m_interceptor(d.data())) {
                         ++m_intercepted;
-                        m_front.writeDatagram(*reply, m_client.address, m_client.port);
+                        if (!reply->isEmpty())
+                            m_front.writeDatagram(*reply, m_client.address, m_client.port);
                         continue;
                     }
                 }
@@ -240,9 +242,19 @@ public:
         m_interceptor = std::move(interceptor);
     }
 
-    // Datagrams the interceptor answered.
+    // Datagrams the interceptor answered or held.
     int intercepted() const {
         return m_intercepted;
+    }
+
+    // Sends a datagram to the session as if the agent had answered.
+    void replyToSession(const QByteArray & datagram) {
+        m_front.writeDatagram(datagram, m_client.address, m_client.port);
+    }
+
+    // Sends a held datagram on to the agent; its answer reaches the session.
+    void forwardToAgent(const QByteArray & datagram) {
+        m_back.writeDatagram(datagram, m_upstream.address, m_upstream.port);
     }
 
     // Every datagram the session sent.
@@ -296,7 +308,8 @@ bool isTimeSync(const V3Message & msg) {
 // process: usmStats counter `stat`, `engineId` as the authoritative engine.
 // pysnmp 7.1.30 answers a request addressed to an engine ID it no longer
 // has with usmStatsUnknownUserNames and its new engine ID.
-QByteArray usmReport(const V3Message & request, usm::UsmStat stat, const QByteArray & engineId) {
+QByteArray usmReport(const V3Message & request, usm::UsmStat stat, const QByteArray & engineId, qint32 boots = 0,
+                     qint32 time = 0) {
     Pdu pdu;
     pdu.type = PduType::Report;
     pdu.requestId = request.requestId().value_or(0);
@@ -304,9 +317,39 @@ QByteArray usmReport(const V3Message & request, usm::UsmStat stat, const QByteAr
     V3Message report;
     report.msgId = request.msgId;
     report.usm.engineId = engineId;
+    report.usm.engineBoots = boots;
+    report.usm.engineTime = time;
     report.usm.userName = request.usm.userName;
     report.scopedPduData = ScopedPdu{engineId, {}, std::move(pdu)};
     const auto bytes = report.encode();
+    Q_ASSERT(bytes.has_value());
+    return *bytes;
+}
+
+// A reply to `request` signed with the key localized to `engineId`, as that
+// engine would send it: a usmStatsNotInTimeWindows Report, or a Response
+// carrying sysUpTime.0. Either carries the clock boots/time.
+QByteArray signedReply(const V3Message & request, const QByteArray & engineId, bool notInTimeWindows, qint32 boots,
+                       qint32 time) {
+    Pdu pdu;
+    pdu.requestId = request.requestId().value_or(0);
+    if (notInTimeWindows) {
+        pdu.type = PduType::Report;
+        pdu.varbinds = {VarBind{usm::usmStatsOid(usm::UsmStat::NotInTimeWindows), Value::counter32(1)}};
+    } else {
+        pdu.type = PduType::Response;
+        pdu.varbinds = {VarBind{sysUpTime0, Value::timeTicks(5)}};
+    }
+    V3Message reply;
+    reply.msgId = request.msgId;
+    reply.securityLevel = SecurityLevel::AuthNoPriv;
+    reply.usm.engineId = engineId;
+    reply.usm.engineBoots = boots;
+    reply.usm.engineTime = time;
+    reply.usm.userName = request.usm.userName;
+    reply.scopedPduData = ScopedPdu{engineId, {}, std::move(pdu)};
+    const QByteArray key = usm::localizedKeyFromPassword(v3AuthPassword, engineId, usm::AuthProtocol::Sha1);
+    const auto bytes = usm::encodeSigned(std::move(reply), key, usm::AuthProtocol::Sha1);
     Q_ASSERT(bytes.has_value());
     return *bytes;
 }
@@ -1476,6 +1519,7 @@ private slots:
         // because the engine ID differs.
         QTest::newRow("unknownUserNames") << int(usm::UsmStat::UnknownUserNames);
         QTest::newRow("wrongDigests") << int(usm::UsmStat::WrongDigests);
+        QTest::newRow("notInTimeWindows") << int(usm::UsmStat::NotInTimeWindows);
     }
 
     void v3ForeignEngineReportRefusedByPin() {
@@ -1511,7 +1555,15 @@ private slots:
         QVERIFY(session.engineId().isEmpty());
     }
 
+    void v3ForeignEngineReportAllowedRediscovers_data() {
+        QTest::addColumn<int>("stat");
+        QTest::newRow("unknownUserNames") << int(usm::UsmStat::UnknownUserNames);
+        // Unauthenticated, so its clock must never be adopted.
+        QTest::newRow("notInTimeWindows") << int(usm::UsmStat::NotInTimeWindows);
+    }
+
     void v3ForeignEngineReportAllowedRediscovers() {
+        QFETCH(int, stat);
         LocalAgent agent;
         RecordingRelay wire(agent.endpoint());
         QSnmpSession session(v3ConfigFor(wire.endpoint()));
@@ -1522,11 +1574,11 @@ private slots:
 
         QVERIFY(agent.restart());
         const QByteArray second = agent.engineId();
-        wire.setInterceptor([first, second](const QByteArray & d) -> std::optional<QByteArray> {
+        wire.setInterceptor([first, second, stat](const QByteArray & d) -> std::optional<QByteArray> {
             const auto msg = authenticatedMessage(d);
             if (!msg || msg->usm.engineId != first)
                 return std::nullopt;
-            return usmReport(*msg, usm::UsmStat::UnknownUserNames, second);
+            return usmReport(*msg, static_cast<usm::UsmStat>(stat), second, 999, 99999);
         });
         const qsizetype probesBefore = wire.probesSent();
 
@@ -1535,8 +1587,55 @@ private slots:
         QCOMPARE(r->first().value.octetString(), std::optional<QByteArray>("qsnmp agent"));
         QCOMPARE(check.seen, (QList<QByteArray>{first, second}));
         QCOMPARE(session.engineId(), second);
+        QCOMPARE(session.engineInfo().boots, qint32(agent.boots())); // not the forged Report's 999
         QCOMPARE(wire.intercepted(), 1);
         QCOMPARE(wire.probesSent(), probesBefore + 1);
+    }
+
+    void v3StaleReplyClockIsNotAdopted_data() {
+        QTest::addColumn<bool>("notInTimeWindows");
+        QTest::newRow("notInTimeWindowsReport") << true;
+        QTest::newRow("response") << false;
+    }
+
+    void v3StaleReplyClockIsNotAdopted() {
+        // A request to the old engine is still outstanding when another
+        // request moves the session to a new engine. The old engine's
+        // signed reply then carries a clock that must not be written into
+        // the new engine's state.
+        QFETCH(bool, notInTimeWindows);
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSessionConfig cfg = v3ConfigFor(wire.endpoint());
+        cfg.retry = {3s, 0}; // the held request must not time out
+        QSnmpSession session(cfg);
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        const QByteArray first = agent.engineId();
+        QVERIFY(agent.restart());
+        const QByteArray second = agent.engineId();
+
+        std::optional<V3Message> held;
+        wire.setInterceptor([&held, first](const QByteArray & d) -> std::optional<QByteArray> {
+            const auto msg = authenticatedMessage(d);
+            if (!msg || isTimeSync(*msg) || msg->usm.engineId != first ||
+                msg->scopedPdu()->pdu.varbinds.first().oid != sysUpTime0)
+                return std::nullopt;
+            held = *msg;
+            return QByteArray(); // hold it
+        });
+        auto stale = session.get({sysUpTime0});
+        QTRY_VERIFY(held.has_value());
+
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value()); // rediscovers the new engine
+        QCOMPARE(session.engineId(), second);
+        const qint32 boots = session.engineInfo().boots;
+        QVERIFY(boots != 777);
+
+        wire.replyToSession(signedReply(*held, first, notInTimeWindows, 777, 7777));
+        const auto r = waitFor(stale);
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(session.engineId(), second);
+        QCOMPARE(session.engineInfo().boots, boots);
     }
 
     void v3SameEngineReportKeepsCurrentHandling() {
