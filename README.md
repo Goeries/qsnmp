@@ -107,8 +107,9 @@ qsnmp::QSnmpSession session({
 discovery has run (empty before, and on v1/v2c sessions);
 `session.engineInfo()` adds the discovery and timeliness state (boots,
 extrapolated engine time). `setEngineIdCheck()` lets the caller veto an
-engine before any authenticated message goes to it — for example trust on
-first use, pinning the engine ID per device:
+engine before anything is addressed to its engine ID or signed with a key
+localized to it — for example trust on first use, pinning the engine ID
+per device:
 
 ```cpp
 session.setEngineIdCheck([pinned](const QByteArray & engineId) {
@@ -122,8 +123,9 @@ the agent reports `usmStatsUnknownEngineIDs`, or answers with a Report
 carrying another engine ID whatever its counter — pysnmp, for one, reports
 `usmStatsUnknownUserNames` for a message addressed to an engine ID it no
 longer has), right after the unauthenticated discovery Report and before
-any key is localized to the engine ID; until then the only datagram sent
-is the noAuthNoPriv probe. A refusal fails the request with
+any key is localized to the engine ID, so nothing is addressed to a
+refused engine ID or signed with a key localized to it. A refusal fails
+the request with
 `Kind::EngineIdRefused` (the engine ID is in `refusedEngineId()`) and the
 session forgets the engine, so the next request discovers and checks
 again. Installing or replacing the check also drops the discovered
@@ -131,6 +133,16 @@ engine, so a check set after the first request still sees it.
 Rediscovery is bounded per request — at most three discoveries and
 checks, the first included: an engine that keeps changing fails the
 request with `Kind::Mismatch`, never `Kind::Security`.
+
+What the check gives is detection of a changed engine ID: a replaced
+device, a misrouted address, an impostor announcing its own ID. It does
+not authenticate the device — the engine ID travels in clear text, so an
+impostor can announce the expected one — and it cannot stop the message
+that reveals a change: on an established session, the first request
+after the device behind the address changed still goes out,
+authenticated under the previous engine's key, and the Report it draws is
+what starts the rediscovery. An impostor that took over the address
+therefore obtains that one message.
 
 ### Receiving traps and informs: QSnmpTrapListener
 
@@ -169,8 +181,8 @@ Failures are values, never exceptions. Every operation resolves to
 - **Security** — v3: a USM Report (wrong digest, unknown user, ...) with
   its `usmStat()`, or a local credential problem
 - **EngineIdRefused** — v3: the session's engine ID check refused the
-  engine discovery found (`refusedEngineId()`); nothing authenticated was
-  sent to it
+  engine discovery found (`refusedEngineId()`); nothing was addressed to
+  that engine ID or signed with a key localized to it
 
 v2c per-varbind exceptions (`noSuchObject`, `noSuchInstance`,
 `endOfMibView`) are **not errors** — they stay in the returned varbinds and

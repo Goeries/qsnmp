@@ -139,8 +139,10 @@ public:
         Mismatch,   // decoded fine, but is not a valid response to the request
         Security,   // v3: USM Report (wrong digest, unknown user, ...) or credential problem
         // v3: the session's engine ID check refused the authoritative engine
-        // found by discovery (QSnmpSession::setEngineIdCheck). Nothing
-        // authenticated was sent to that engine.
+        // found by discovery (QSnmpSession::setEngineIdCheck). Nothing was
+        // addressed to that engine ID or signed with a key localized to it.
+        // On a rediscovery, the request that drew the new engine's Report
+        // had already gone out under the previous engine's key.
         EngineIdRefused,
     };
 
@@ -609,8 +611,17 @@ public:
     //
     // It runs after the unauthenticated discovery Report is validated and
     // before any key is localized to the engine ID or any authenticated or
-    // encrypted message is built for it; up to then the only message sent
-    // is the noAuthNoPriv probe. On Refuse the request fails with
+    // encrypted message is built for it: nothing is ever addressed to a
+    // refused engine ID or signed with a key localized to it, beyond the
+    // noAuthNoPriv probe that discovered it. Whatever answers at the target
+    // may still have received one authenticated message: on a rediscovery,
+    // the request that drew the Report went out (possibly encrypted) under
+    // the previous engine's key, so an impostor that took over the address
+    // holds that one message. The check detects a changed engine ID; it
+    // does not authenticate the device, since the engine ID travels in
+    // clear text and an impostor can announce the expected one.
+    //
+    // On Refuse the request fails with
     // QSnmpError::Kind::EngineIdRefused, the session forgets the engine,
     // and the next request discovers and checks again. The check must not
     // throw or destroy the session. It may call setEngineIdCheck(): it stays

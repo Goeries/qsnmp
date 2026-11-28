@@ -18,7 +18,7 @@ via QTask's `.then()`/`.toFuture()`.
 | `AgentError` | Response with `error-status != noError`            | `ErrorStatus`, 1-based `errorIndex` [CC-4], `errorOid()` resolved against the request |
 | `Mismatch`   | decoded fine, but not a valid response (wrong PDU type, version, community, request-id echo) | text |
 | `Security`   | v3: USM Report (wrong digest, unknown user, ...) or local credential problem | `usmStat()` for Reports |
-| `EngineIdRefused` | v3: the engine ID check refused the engine discovery found; nothing authenticated was sent to it | `refusedEngineId()` |
+| `EngineIdRefused` | v3: the engine ID check refused the engine discovery found; nothing was addressed to that engine ID or signed with a key localized to it | `refusedEngineId()` |
 
 Deliberate choices:
 - **v2c exceptions are not errors.** `noSuchObject` / `noSuchInstance` /
@@ -204,17 +204,34 @@ the extrapolated engine `time`.
 
 `setEngineIdCheck(EngineIdCheck)` installs a synchronous
 `EngineIdDecision(const QByteArray & engineId)` callback — the hook for
-pinning a device's engine ID (trust on first use). The threat: whoever
-answers discovery chooses the engine ID the session localizes its keys to,
-so an impostor at the device's address would otherwise receive messages
-authenticated (and possibly encrypted) under keys bound to an engine ID
-it picked, material for an offline password attack.
+pinning a device's engine ID (trust on first use). Whoever answers
+discovery chooses the engine ID the session localizes its keys to; the
+check lets the caller refuse an engine ID it does not expect before any
+key is localized to it.
+
+What it guarantees: nothing is addressed to a refused engine ID or signed
+with a key localized to it, beyond the noAuthNoPriv probe that discovered
+it, which carries no key material.
+
+What it does not: it detects a changed engine ID (a replaced device, a
+misrouted address, an impostor announcing its own ID), but it does not
+authenticate the device — the engine ID travels in clear text, so an
+impostor can announce the expected one and pass. Nor can it stop the
+message that reveals a change: on an established session, the first
+request after the device behind the address changed goes out
+authenticated (possibly encrypted) under the previous engine's key, and
+the Report it draws is what starts the rediscovery. An impostor that took
+over the address therefore obtains one message authenticated under the
+old engine's key — material for offline password guessing, since that key
+derives from the password and the old engine ID, which is no secret.
 
 - **Where it runs**: in the discovery step, after the Report is validated
   (a Report carrying a non-empty engine ID) and before the engine ID is
   stored, before any key is localized to it, and before the time-sync or
-  request message is built. Up to that point the only datagram sent is
-  the noAuthNoPriv probe, which carries no key material.
+  request message is built. Up to that point nothing has been addressed
+  to that engine ID but the noAuthNoPriv probe, which carries no key
+  material (on a rediscovery, earlier messages went to the previous
+  engine ID, as described above).
 - **When**: once per discovery — the first request, every rediscovery
   after `usmStatsUnknownEngineIDs` or a Report from another engine ID (the
   answers an engine with a new identity gives to a message for the old
