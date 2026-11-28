@@ -5,7 +5,7 @@
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](https://en.cppreference.com/w/cpp/23)
 ![Qt6](https://img.shields.io/badge/Qt-6-41cd52.svg)
 
-> **Status: v0.2.1.** The Manager surface — the `QSnmpSession` verbs,
+> **Status: v0.3.0.** The Manager surface — the `QSnmpSession` verbs,
 > `Value`, `Oid` and `QSnmpError` — is stable as of the first tagged
 > release; while the project is pre-1.0, breaking changes to it bump the
 > minor version. The Agent (v1/v2c/v3) works and is tested (unit + pysnmp
@@ -82,8 +82,9 @@ Setting `v3User` switches the session to SNMPv3/USM — same verbs, same
 walk, same informs. Engine discovery, timeliness synchronization, signing,
 verification and (with `QSNMP_WITH_PRIVACY`) encryption are automatic, as
 is the once-per-incident recovery for `usmStatsNotInTimeWindows` (resync)
-and `usmStatsUnknownEngineIDs` (rediscovery); other USM Reports surface as
-typed `Kind::Security` errors carrying the `usm::UsmStat`.
+and for a changed engine — `usmStatsUnknownEngineIDs`, or any usmStats
+Report carrying another engine ID (rediscovery); other USM Reports surface
+as typed `Kind::Security` errors carrying the `usm::UsmStat`.
 
 ```cpp
 qsnmp::QSnmpSession session({
@@ -101,6 +102,47 @@ qsnmp::QSnmpSession session({
 // first use; responses that fail MAC verification are discarded without
 // consuming the request, like everything else unauthentic.
 ```
+
+`session.engineId()` returns the agent's authoritative engine ID once
+discovery has run (empty before, and on v1/v2c sessions);
+`session.engineInfo()` adds the discovery and timeliness state (boots,
+extrapolated engine time). `setEngineIdCheck()` lets the caller veto an
+engine before anything is addressed to its engine ID or signed with a key
+localized to it — for example trust on first use, pinning the engine ID
+per device:
+
+```cpp
+session.setEngineIdCheck([pinned](const QByteArray & engineId) {
+    return pinned.isEmpty() || engineId == pinned ? qsnmp::QSnmpSession::EngineIdDecision::Allow
+                                                  : qsnmp::QSnmpSession::EngineIdDecision::Refuse;
+});
+```
+
+The check runs once per discovery (and again on each rediscovery: when
+the agent reports `usmStatsUnknownEngineIDs`, or answers with a Report
+carrying another engine ID whatever its counter — pysnmp, for one, reports
+`usmStatsUnknownUserNames` for a message addressed to an engine ID it no
+longer has), right after the unauthenticated discovery Report and before
+any key is localized to the engine ID, so nothing is addressed to a
+refused engine ID or signed with a key localized to it. A refusal fails
+the request with
+`Kind::EngineIdRefused` (the engine ID is in `refusedEngineId()`) and the
+session forgets the engine, so the next request discovers and checks
+again. Installing or replacing the check also drops the discovered
+engine, so a check set after the first request still sees it.
+Rediscovery is bounded per request — at most three discoveries and
+checks, the first included: an engine that keeps changing fails the
+request with `Kind::Mismatch`, never `Kind::Security`.
+
+What the check gives is detection of a changed engine ID: a replaced
+device, a misrouted address, an impostor announcing its own ID. It does
+not authenticate the device — the engine ID travels in clear text, so an
+impostor can announce the expected one — and it cannot stop the message
+that reveals a change: on an established session, the first request
+after the device behind the address changed still goes out,
+authenticated under the previous engine's key, and the Report it draws is
+what starts the rediscovery. An impostor that took over the address
+therefore obtains that one message.
 
 ### Receiving traps and informs: QSnmpTrapListener
 
@@ -136,6 +178,11 @@ Failures are values, never exceptions. Every operation resolves to
   and the failing OID resolved against the request
 - **Mismatch** — well-formed but not a valid response (wrong PDU type,
   version, request-id echo)
+- **Security** — v3: a USM Report (wrong digest, unknown user, ...) with
+  its `usmStat()`, or a local credential problem
+- **EngineIdRefused** — v3: the session's engine ID check refused the
+  engine discovery found (`refusedEngineId()`); nothing was addressed to
+  that engine ID or signed with a key localized to it
 
 v2c per-varbind exceptions (`noSuchObject`, `noSuchInstance`,
 `endOfMibView`) are **not errors** — they stay in the returned varbinds and
@@ -315,7 +362,7 @@ onto the path and linking Qt.
 
 ```sh
 git submodule add https://github.com/Goeries/qsnmp.git external/qsnmp
-git -C external/qsnmp checkout v0.2.1           # pin a release
+git -C external/qsnmp checkout v0.3.0           # pin a release
 git -C external/qsnmp submodule update --init   # pulls asn1 + qtcoroutine
 ```
 
@@ -330,7 +377,7 @@ target_link_libraries(myapp PRIVATE qsnmp::qsnmp)
 include(FetchContent)
 FetchContent_Declare(qsnmp
     GIT_REPOSITORY https://github.com/Goeries/qsnmp.git
-    GIT_TAG v0.2.1
+    GIT_TAG v0.3.0
     GIT_SUBMODULES_RECURSE ON
 )
 FetchContent_MakeAvailable(qsnmp)

@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <expected>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <stop_token>
 #include <utility>
@@ -136,6 +138,12 @@ public:
         AgentError, // Response-PDU with error-status != noError
         Mismatch,   // decoded fine, but is not a valid response to the request
         Security,   // v3: USM Report (wrong digest, unknown user, ...) or credential problem
+        // v3: the session's engine ID check refused the authoritative engine
+        // found by discovery (QSnmpSession::setEngineIdCheck). Nothing was
+        // addressed to that engine ID or signed with a key localized to it.
+        // On a rediscovery, the request that drew the new engine's Report
+        // had already gone out under the previous engine's key.
+        EngineIdRefused,
     };
 
     QSnmpError() = default;
@@ -186,6 +194,17 @@ public:
         return err;
     }
 
+    // The engine ID check refused `engineId`, the snmpEngineID the agent
+    // announced in its discovery Report.
+    [[nodiscard]] static QSnmpError engineIdRefused(QByteArray engineId) {
+        QSnmpError err;
+        err.m_kind = Kind::EngineIdRefused;
+        err.m_text = QStringLiteral("engine ID check refused the discovered authoritative engine %1")
+                         .arg(QString::fromLatin1(engineId.toHex()));
+        err.m_engineId = std::move(engineId);
+        return err;
+    }
+
     [[nodiscard]] Kind kind() const {
         return m_kind;
     }
@@ -233,6 +252,11 @@ public:
         return m_usmStat;
     }
 
+    // Kind::EngineIdRefused details: the refused engine ID (empty otherwise).
+    [[nodiscard]] const QByteArray & refusedEngineId() const {
+        return m_engineId;
+    }
+
 private:
     Kind m_kind = Kind::Mismatch;
     QString m_text;
@@ -242,6 +266,7 @@ private:
     qint32 m_errorIndex = 0;
     std::optional<Oid> m_errorOid;
     std::optional<usm::UsmStat> m_usmStat;
+    QByteArray m_engineId;
 };
 
 template<typename T>
@@ -262,6 +287,18 @@ struct QSnmpSessionConfig {
     // automatic. `version` and `community` are then unused.
     std::optional<QSnmpV3User> v3User;
     QByteArray contextName; // v3 contextName (default: the empty context)
+};
+
+// What a v3 session knows about the agent's authoritative engine (RFC 3414
+// §2.3 / §4); a snapshot taken by QSnmpSession::engineInfo().
+struct QSnmpEngineInfo {
+    bool discovered = false; // engineId learned by discovery and allowed by the engine ID check
+    bool timeSynced = false; // boots/time adopted from an authenticated message (auth levels only)
+    QByteArray engineId;     // snmpEngineID; empty until discovered, and always on v1/v2c
+    qint32 boots = 0;        // snmpEngineBoots; 0 until timeSynced
+    qint32 time = 0;         // snmpEngineTime extrapolated to now; 0 until timeSynced
+
+    friend bool operator==(const QSnmpEngineInfo &, const QSnmpEngineInfo &) = default;
 };
 
 struct QSnmpGetAllOptions {
@@ -540,6 +577,85 @@ public:
         return m_transport;
     }
 
+    // ---- SNMPv3 authoritative engine ---------------------------------
+
+    enum class EngineIdDecision : quint8 { Allow, Refuse };
+
+    // Receives the snmpEngineID from a discovery Report and decides whether
+    // the session may talk to that engine.
+    using EngineIdCheck = std::function<EngineIdDecision(const QByteArray & engineId)>;
+
+    // Installs the engine ID check of a v3 session — e.g. trust on first
+    // use: pin the engine ID the first discovery reports and refuse any
+    // other later. No check (the default, or an empty function) allows
+    // every engine; v1/v2c sessions never call it.
+    //
+    // The check runs synchronously on the session's thread, inside the
+    // request that triggered the discovery, once per discovery: on the
+    // first request, and again whenever the session rediscovers — after the
+    // agent answers with usmStatsUnknownEngineIDs or with any usmStats
+    // Report carrying another engine ID (how an engine with a new identity
+    // answers a message for the old one; agents differ in the counter), and
+    // after a refusal. Rediscovery is bounded per request (at most three
+    // discoveries and checks, the first included): if the engine keeps
+    // changing, the request fails with Kind::Mismatch.
+    //
+    // The check is stored once and called in place, so state it keeps in
+    // itself (a mutable lambda's captures, a functor's members) persists
+    // from one discovery to the next — a pin can live inside the callable.
+    // Concurrent first requests (getAll chunks, walkTable columns) each run
+    // a discovery, so each is checked. A usmStatsNotInTimeWindows resync
+    // (e.g. after a reboot that bumped snmpEngineBoots) is not a discovery:
+    // that Report is signed with the key localized to the allowed engine
+    // ID, so it cannot come from another engine.
+    //
+    // It runs after the unauthenticated discovery Report is validated and
+    // before any key is localized to the engine ID or any authenticated or
+    // encrypted message is built for it: nothing is ever addressed to a
+    // refused engine ID or signed with a key localized to it, beyond the
+    // noAuthNoPriv probe that discovered it. Whatever answers at the target
+    // may still have received one authenticated message: on a rediscovery,
+    // the request that drew the Report went out (possibly encrypted) under
+    // the previous engine's key, so an impostor that took over the address
+    // holds that one message. The check detects a changed engine ID; it
+    // does not authenticate the device, since the engine ID travels in
+    // clear text and an impostor can announce the expected one.
+    //
+    // On Refuse the request fails with
+    // QSnmpError::Kind::EngineIdRefused, the session forgets the engine,
+    // and the next request discovers and checks again. The check must not
+    // throw or destroy the session. It may call setEngineIdCheck(): it stays
+    // alive until it returns, its answer stands for the discovery it was
+    // called for, and the replacement checks the next discovery.
+    //
+    // Installing, replacing or clearing the check drops the engine the
+    // session has discovered, so the next request rediscovers and the check
+    // now in place sees that engine; a check installed after the first
+    // request is never bypassed by the cached engine. Requests already in
+    // flight finish with the keys they were sent under.
+    void setEngineIdCheck(EngineIdCheck check) {
+        m_engineIdCheck = check ? std::make_shared<const EngineIdCheck>(std::move(check)) : nullptr;
+        m_engine.reset();
+    }
+
+    // The authoritative engine ID learned by v3 discovery (and allowed by
+    // the engine ID check). Empty before discovery, after a refusal, and on
+    // v1/v2c sessions.
+    [[nodiscard]] const QByteArray & engineId() const {
+        return m_engine.engineId;
+    }
+
+    // engineId() plus the discovery and timeliness state.
+    [[nodiscard]] QSnmpEngineInfo engineInfo() const {
+        return QSnmpEngineInfo{
+            .discovered = m_engine.discovered,
+            .timeSynced = m_engine.timeSynced,
+            .engineId = m_engine.engineId,
+            .boots = m_engine.timeSynced ? m_engine.boots : 0,
+            .time = m_engine.estimatedTime(),
+        };
+    }
+
     // sysUpTime.0 (1.3.6.1.2.1.1.3.0) and snmpTrapOID.0 (1.3.6.1.6.3.1.1.4.1.0).
     [[nodiscard]] static Oid sysUpTimeInstance() {
         return Oid{1, 3, 6, 1, 2, 1, 1, 3, 0};
@@ -742,14 +858,28 @@ private:
         return m_config.v3User->securityLevel;
     }
 
+    // Whether the engine state still describes `engineId`. Another request
+    // may drop or replace the engine while a reply is outstanding; a reply
+    // is applied (clock, size limit, reset) only to the engine it came from.
+    [[nodiscard]] bool engineIs(const QByteArray & engineId) const {
+        return m_engine.discovered && m_engine.engineId == engineId;
+    }
+
     // Response filter for authenticated exchanges: accept what verifies
     // with our key, plus the unauthenticated identity-level Reports an
-    // engine CANNOT sign (it has no user context yet). Everything else —
-    // including forged "noAuthNoPriv Response" injections — is dropped
-    // without consuming the pending request (same defense as the
-    // community filter).
+    // engine CANNOT sign (it has no user context yet), plus any
+    // unauthenticated usmStats Report carrying another engine ID than the
+    // one the message went to — the cue that a different engine now answers
+    // at the target (fromAnotherEngine). Admitting those adds nothing a
+    // forger could not already do with a usmStatsUnknownEngineIDs Report:
+    // the session only rediscovers, and the probe's answer goes through the
+    // engine ID check. Everything else — including forged "noAuthNoPriv
+    // Response" injections and same-engine Reports the engine could have
+    // signed — is dropped without consuming the pending request (same
+    // defense as the community filter).
     [[nodiscard]] QSnmpTransport::ResponseFilter v3AuthFilter() const {
-        return [authKey = m_engine.authKey, proto = m_config.v3User->authProtocol](const QByteArray & datagram) {
+        return [authKey = m_engine.authKey, engineId = m_engine.engineId,
+                proto = m_config.v3User->authProtocol](const QByteArray & datagram) {
             if (usm::verify(datagram, authKey, proto).has_value())
                 return true;
             const auto msg = V3Message::decode(datagram);
@@ -759,9 +889,34 @@ private:
             if (sp == nullptr || sp->pdu.type != PduType::Report || sp->pdu.varbinds.isEmpty())
                 return false;
             const auto stat = usm::usmStatFromOid(sp->pdu.varbinds.first().oid);
+            if (fromAnotherEngine(*msg, stat, engineId))
+                return true;
             return stat == usm::UsmStat::UnknownEngineIds || stat == usm::UsmStat::UnknownUserNames ||
                    stat == usm::UsmStat::UnsupportedSecLevels;
         };
+    }
+
+    // A usmStats Report whose msgAuthoritativeEngineID differs from the
+    // engine the request was sent to: that engine is no longer the one
+    // answering (agents differ in which counter they report for a message
+    // addressed to an engine ID they do not have — usmStatsUnknownEngineIDs
+    // per RFC 3414 §3.2 step 3, but e.g. usmStatsUnknownUserNames or
+    // usmStatsWrongDigests elsewhere). The session takes it only as the cue
+    // to rediscover; nothing in the unauthenticated Report is adopted.
+    [[nodiscard]] static bool fromAnotherEngine(const V3Message & report, std::optional<usm::UsmStat> stat,
+                                                const QByteArray & sentTo) {
+        return stat.has_value() && report.usm.engineId != sentTo;
+    }
+
+    // The engine at the target changed again after this request already
+    // rediscovered: two engines answering in turn. Bounded, and not a
+    // credential problem, so not Kind::Security.
+    [[nodiscard]] static QSnmpError engineChangedAgain(const QByteArray & reported = {}) {
+        return QSnmpError::mismatch(
+            QStringLiteral("authoritative engine changed again during the request%1; giving up")
+                .arg(reported.isEmpty()
+                         ? QString()
+                         : QStringLiteral(" (Report from engine %1)").arg(QString::fromLatin1(reported.toHex()))));
     }
 
     // Sign/encrypt per `msg.securityLevel` with the session keys, enforce
@@ -799,9 +954,17 @@ private:
         co_return std::move(*raw);
     }
 
-    // Engine discovery (RFC 3414 §4) and timeliness sync (§2.3). Cached;
-    // cheap on every request after the first.
-    QtCoroutine::QTask<SnmpResult<void>> ensureEngine(std::stop_token st) {
+    // Engine discovery (RFC 3414 §4), the engine ID check, and timeliness
+    // sync (§2.3). Cached; cheap on every request after the first.
+    //
+    // The sync exchange starts over from discovery when its reply is a
+    // Report from another engine, or when another request on this session
+    // reset the engine state meanwhile (a refusal or a rediscovery) — rather
+    // than finishing against an engine the session has dropped.
+    // `syncRestarted` belongs to the calling request (requestV3) and allows
+    // one such restart per request, however often the request comes back
+    // here, so engines answering in turn cannot loop.
+    QtCoroutine::QTask<SnmpResult<void>> ensureEngine(std::stop_token st, bool & syncRestarted) {
         const QSnmpV3User & user = *m_config.v3User;
 
         if (!m_engine.discovered) {
@@ -827,7 +990,25 @@ private:
             if (rsp == nullptr || rsp->pdu.type != PduType::Report || resp->usm.engineId.isEmpty())
                 co_return std::unexpected(QSnmpError::security(
                     QStringLiteral("engine discovery failed: expected a Report carrying the engine ID")));
-            m_engine.engineId = resp->usm.engineId;
+            const QByteArray & discoveredId = resp->usm.engineId;
+
+            // The engine ID check (setEngineIdCheck). Nothing derived from
+            // discoveredId exists yet: no key is localized to it, and nothing
+            // has been addressed to it but the probe above. A refusal leaves
+            // the session undiscovered, so the next request probes and checks
+            // again. The check is called in place, so state it keeps in
+            // itself persists; the local reference keeps it alive should it
+            // replace itself while running.
+            if (const std::shared_ptr<const EngineIdCheck> check = m_engineIdCheck;
+                check && (*check)(discoveredId) != EngineIdDecision::Allow) {
+                m_engine.reset();
+                co_return std::unexpected(QSnmpError::engineIdRefused(discoveredId));
+            }
+
+            // Nothing of a previous engine (clock, keys) carries over.
+            if (m_engine.engineId != discoveredId)
+                m_engine.reset();
+            m_engine.engineId = discoveredId;
             m_engine.peerMaxMsgSize = std::min<qint64>(maxDatagramSize, resp->msgMaxSize);
             if (user.authProtocol != usm::AuthProtocol::None) {
                 m_engine.authKey =
@@ -849,14 +1030,15 @@ private:
             // engine answers with a SIGNED usmStatsNotInTimeWindows Report
             // (it knows the user key) carrying its real boots/time — or,
             // if its own boots is still 0, with a normal Response.
+            const QByteArray syncedId = m_engine.engineId;
             V3Message sync;
             sync.msgId = m_transport.allocateRequestId();
             sync.reportable = true;
             sync.securityLevel = SecurityLevel::AuthNoPriv; // priv needs boots/time for the IV
-            sync.usm.engineId = m_engine.engineId;
+            sync.usm.engineId = syncedId;
             sync.usm.userName = user.userName;
             ScopedPdu sp;
-            sp.contextEngineId = m_engine.engineId;
+            sp.contextEngineId = syncedId;
             sp.contextName = m_config.contextName;
             sp.pdu.type = PduType::GetRequest;
             sp.pdu.requestId = m_transport.allocateRequestId();
@@ -875,8 +1057,23 @@ private:
             if (rsp->pdu.type == PduType::Report) {
                 const auto stat = rsp->pdu.varbinds.isEmpty() ? std::optional<usm::UsmStat>{}
                                                               : usm::usmStatFromOid(rsp->pdu.varbinds.first().oid);
+                if (fromAnotherEngine(*resp, stat, syncedId)) {
+                    if (engineIs(syncedId))
+                        m_engine.reset();
+                    if (syncRestarted)
+                        co_return std::unexpected(engineChangedAgain(resp->usm.engineId));
+                    syncRestarted = true;
+                    co_return co_await ensureEngine(st, syncRestarted); // rediscover, which runs the check
+                }
                 if (stat != usm::UsmStat::NotInTimeWindows)
                     co_return std::unexpected(reportError(stat));
+            }
+            if (!engineIs(syncedId)) {
+                // The engine was dropped meanwhile: start over.
+                if (syncRestarted)
+                    co_return std::unexpected(engineChangedAgain());
+                syncRestarted = true;
+                co_return co_await ensureEngine(st, syncRestarted);
             }
             m_engine.boots = resp->usm.engineBoots;
             m_engine.timeBase = resp->usm.engineTime;
@@ -911,8 +1108,13 @@ private:
 
     // The v3 verb core: discovery/sync, build + protect + send, unwrap +
     // verify the reply, map Reports — with one automatic recovery for
-    // NotInTimeWindows (resync) and one for UnknownEngineIDs (rediscover),
-    // per RFC 3414 §3.2 step 7.
+    // NotInTimeWindows (resync) and one rediscovery, per RFC 3414 §3.2
+    // step 7, for UnknownEngineIDs or a Report from another engine.
+    //
+    // Engine changes are bounded per request: one rediscovery here and one
+    // restart of the time sync (ensureEngine), so at most three discoveries
+    // and three engine ID checks, the first discovery included, before the
+    // request fails with Kind::Mismatch.
     QtCoroutine::QTask<SnmpResult<QList<VarBind>>> requestV3(Pdu pdu, std::stop_token st) {
         const QSnmpV3User & user = *m_config.v3User;
         if (auto bad = user.validate())
@@ -920,8 +1122,9 @@ private:
 
         bool resynced = false;
         bool rediscovered = false;
+        bool syncRestarted = false;
         for (;;) {
-            if (auto engine = co_await ensureEngine(st); !engine)
+            if (auto engine = co_await ensureEngine(st, syncRestarted); !engine)
                 co_return std::unexpected(engine.error());
 
             V3Message msg;
@@ -937,6 +1140,11 @@ private:
 
             auto filter =
                 user.securityLevel != SecurityLevel::NoAuthNoPriv ? v3AuthFilter() : QSnmpTransport::ResponseFilter{};
+            // The reply is checked against the engine and decrypted with the
+            // key this request was sent under, even if another request drops
+            // the engine meanwhile.
+            const QByteArray sentTo = m_engine.engineId;
+            const QByteArray privKey = m_engine.privKey;
             auto raw = co_await exchangeV3(std::move(msg), std::move(filter), st);
             if (!raw)
                 co_return std::unexpected(raw.error());
@@ -944,7 +1152,7 @@ private:
             if (!resp)
                 co_return std::unexpected(QSnmpError::fromDecode(resp.error()));
             if (resp->isEncrypted()) {
-                if (auto dec = usm::decryptInMessage(*resp, m_engine.privKey, user.privProtocol); !dec)
+                if (auto dec = usm::decryptInMessage(*resp, privKey, user.privProtocol); !dec)
                     co_return std::unexpected(QSnmpError::security(dec.error().text(), usm::UsmStat::DecryptionErrors));
             }
             const ScopedPdu * sp = resp->scopedPdu();
@@ -954,18 +1162,39 @@ private:
             if (sp->pdu.type == PduType::Report) {
                 const auto stat = sp->pdu.varbinds.isEmpty() ? std::optional<usm::UsmStat>{}
                                                              : usm::usmStatFromOid(sp->pdu.varbinds.first().oid);
+                if (fromAnotherEngine(*resp, stat, sentTo)) {
+                    // Another engine answers at the target, whatever
+                    // counter it reports: drop ours, rediscover (which runs
+                    // the engine ID check) and retry once. The Report's own
+                    // engine ID is not used; the probe's answer is.
+                    if (rediscovered)
+                        co_return std::unexpected(engineChangedAgain(resp->usm.engineId));
+                    if (engineIs(sentTo))
+                        m_engine.reset();
+                    rediscovered = true;
+                    continue;
+                }
                 if (stat == usm::UsmStat::NotInTimeWindows && !resynced) {
                     // Signed Report (the filter verified it): adopt the
-                    // engine's clock and retry once.
-                    m_engine.boots = resp->usm.engineBoots;
-                    m_engine.timeBase = resp->usm.engineTime;
-                    m_engine.sinceSync.start();
-                    m_engine.timeSynced = true;
+                    // engine's clock and retry once — into that engine's
+                    // state only. If another request dropped or replaced
+                    // the engine meanwhile, the retry runs against the
+                    // current state instead (as the time-sync step does).
+                    if (engineIs(sentTo)) {
+                        m_engine.boots = resp->usm.engineBoots;
+                        m_engine.timeBase = resp->usm.engineTime;
+                        m_engine.sinceSync.start();
+                        m_engine.timeSynced = true;
+                    }
                     resynced = true;
                     continue;
                 }
                 if (stat == usm::UsmStat::UnknownEngineIds && !rediscovered) {
-                    m_engine.reset(); // engine restarted with a new identity
+                    // Engine restarted with a new identity (or another
+                    // engine answers at this address): rediscover, which
+                    // runs the engine ID check again.
+                    if (engineIs(sentTo))
+                        m_engine.reset();
                     rediscovered = true;
                     continue;
                 }
@@ -981,10 +1210,13 @@ private:
                                              .arg(sp->pdu.requestId)
                                              .arg(pdu.requestId)));
 
-            // Verified responses keep our view of the engine fresh.
-            if (user.securityLevel != SecurityLevel::NoAuthNoPriv)
-                m_engine.updateTimeline(resp->usm);
-            m_engine.peerMaxMsgSize = std::min<qint64>(maxDatagramSize, resp->msgMaxSize);
+            // Verified responses keep our view of the engine fresh — the
+            // view of the engine that answered, if the session still has it.
+            if (engineIs(sentTo)) {
+                if (user.securityLevel != SecurityLevel::NoAuthNoPriv)
+                    m_engine.updateTimeline(resp->usm);
+                m_engine.peerMaxMsgSize = std::min<qint64>(maxDatagramSize, resp->msgMaxSize);
+            }
 
             Pdu response = sp->pdu;
             co_return takeResult(response, pdu);
@@ -995,6 +1227,7 @@ private:
     QSnmpTransport m_transport;
     QElapsedTimer m_uptime;
     V3EngineState m_engine;
+    std::shared_ptr<const EngineIdCheck> m_engineIdCheck; // shared so a running check survives its replacement
 };
 
 // ------------------------------------------------------------------
