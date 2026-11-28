@@ -615,8 +615,15 @@ public:
     // throw or destroy the session. It may call setEngineIdCheck(): it stays
     // alive until it returns, its answer stands for the discovery it was
     // called for, and the replacement checks the next discovery.
+    //
+    // Installing, replacing or clearing the check drops the engine the
+    // session has discovered, so the next request rediscovers and the check
+    // now in place sees that engine; a check installed after the first
+    // request is never bypassed by the cached engine. Requests already in
+    // flight finish with the keys they were sent under.
     void setEngineIdCheck(EngineIdCheck check) {
         m_engineIdCheck = check ? std::make_shared<const EngineIdCheck>(std::move(check)) : nullptr;
+        m_engine.reset();
     }
 
     // The authoritative engine ID learned by v3 discovery (and allowed by

@@ -1407,6 +1407,42 @@ private slots:
         QCOMPARE(replacement.seen, QList<QByteArray>{agent.engineId()});
     }
 
+    void v3SettingTheCheckDropsTheDiscoveredEngine() {
+        LocalAgent agent;
+        RecordingRelay wire(agent.endpoint());
+        QSnmpSession session(v3ConfigFor(wire.endpoint()));
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value()); // discovered with no check
+        QCOMPARE(session.engineId(), agent.engineId());
+        const qsizetype authenticatedBefore = wire.authenticatedSent();
+
+        // A check installed after discovery sees the engine: the cached one
+        // is dropped at once and nothing authenticated goes out unchecked.
+        RecordingCheck refuse{QSnmpSession::EngineIdDecision::Refuse, {}};
+        session.setEngineIdCheck(refuse.fn());
+        QVERIFY(session.engineId().isEmpty());
+        QVERIFY(!session.engineInfo().discovered);
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(refuse.seen, QList<QByteArray>{agent.engineId()});
+        QCOMPARE(wire.probesSent(), 2);
+        QCOMPARE(wire.authenticatedSent(), authenticatedBefore);
+
+        // Replacing it does the same: one more discovery, seen by the new check.
+        RecordingCheck allow;
+        session.setEngineIdCheck(allow.fn());
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        QCOMPARE(allow.seen, QList<QByteArray>{agent.engineId()});
+        QCOMPARE(wire.probesSent(), 3);
+
+        // Clearing it drops the engine too; then every engine is allowed.
+        session.setEngineIdCheck({});
+        QVERIFY(session.engineId().isEmpty());
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+        QCOMPARE(wire.probesSent(), 4);
+        QCOMPARE(allow.seen.size(), 1);
+    }
+
     void v3ResyncAfterRebootKeepsAllowedEngine() {
         // A reboot that keeps the identity bumps boots: the session resyncs
         // on the signed notInTimeWindows Report. That is not a discovery,

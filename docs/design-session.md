@@ -228,6 +228,11 @@ it picked, material for an offline password attack.
   time-sync exchange when another request resets the engine state starts
   over (rediscovery, check) instead of finishing against the dropped
   engine.
+- **Installing or replacing the check** (or clearing it) drops the
+  discovered engine, so the next request rediscovers and the check now in
+  place sees it; a check installed after the first request is never
+  bypassed by the cached engine. Requests already in flight finish with
+  the keys they were sent under.
 - **State**: the check is stored once and called in place, so state it
   keeps in itself (a mutable lambda's pin) persists across discoveries. It
   may replace itself while running; it stays alive until it returns, its

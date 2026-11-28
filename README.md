@@ -126,7 +126,8 @@ any key is localized to the engine ID; until then the only datagram sent
 is the noAuthNoPriv probe. A refusal fails the request with
 `Kind::EngineIdRefused` (the engine ID is in `refusedEngineId()`) and the
 session forgets the engine, so the next request discovers and checks
-again. Rediscovery is bounded per request: an engine that keeps changing
+again. Installing or replacing the check also drops the discovered
+engine, so a check set after the first request still sees it. Rediscovery is bounded per request: an engine that keeps changing
 fails the request with `Kind::Mismatch`, never `Kind::Security`.
 
 ### Receiving traps and informs: QSnmpTrapListener
