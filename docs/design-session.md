@@ -228,6 +228,10 @@ it picked, material for an offline password attack.
   time-sync exchange when another request resets the engine state starts
   over (rediscovery, check) instead of finishing against the dropped
   engine.
+- **State**: the check is stored once and called in place, so state it
+  keeps in itself (a mutable lambda's pin) persists across discoveries. It
+  may replace itself while running; it stays alive until it returns, its
+  answer stands for that discovery, and the replacement checks the next.
 - No check (the default) allows every engine; v1/v2c sessions never call
   it.
 

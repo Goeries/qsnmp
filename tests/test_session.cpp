@@ -1361,6 +1361,52 @@ private slots:
         QCOMPARE(agent.stats().usmStat(usm::UsmStat::WrongDigests), quint32(0));
     }
 
+    void v3MutableLambdaPinRefusesChangedEngine() {
+        // Trust on first use with the pin held inside the callable itself:
+        // the session must call the stored check, not a fresh copy of it.
+        LocalAgent agent;
+        QSnmpSession session(v3ConfigFor(agent.endpoint()));
+        session.setEngineIdCheck([pin = QByteArray()](const QByteArray & engineId) mutable {
+            if (pin.isEmpty())
+                pin = engineId;
+            return engineId == pin ? QSnmpSession::EngineIdDecision::Allow : QSnmpSession::EngineIdDecision::Refuse;
+        });
+        QVERIFY(waitFor(session.get({sysDescr0})).has_value());
+
+        QVERIFY(agent.restart());
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r.has_value());
+        QCOMPARE(r.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(r.error().refusedEngineId(), agent.engineId());
+    }
+
+    void v3EngineIdCheckMayReplaceItself() {
+        // The running check replaces itself, then still reads its own
+        // capture: it must stay alive until it returns. Its answer stands
+        // for this discovery; the replacement checks the next one.
+        LocalAgent agent;
+        QSnmpSession session(v3ConfigFor(agent.endpoint()));
+        RecordingCheck replacement{QSnmpSession::EngineIdDecision::Refuse, {}};
+        int firstCalls = 0;
+        session.setEngineIdCheck([&session, &replacement, &firstCalls,
+                                  verdict = QByteArray("allow")](const QByteArray &) {
+            ++firstCalls;
+            session.setEngineIdCheck(replacement.fn());
+            return verdict == "allow" ? QSnmpSession::EngineIdDecision::Allow : QSnmpSession::EngineIdDecision::Refuse;
+        });
+        const auto r = waitFor(session.get({sysDescr0}));
+        QVERIFY2(r.has_value(), qPrintable(r ? QString() : r.error().text()));
+        QCOMPARE(firstCalls, 1);
+        QVERIFY(replacement.seen.isEmpty());
+
+        QVERIFY(agent.restart());
+        const auto r2 = waitFor(session.get({sysDescr0}));
+        QVERIFY(!r2.has_value());
+        QCOMPARE(r2.error().kind(), QSnmpError::Kind::EngineIdRefused);
+        QCOMPARE(firstCalls, 1);
+        QCOMPARE(replacement.seen, QList<QByteArray>{agent.engineId()});
+    }
+
     void v3ResyncAfterRebootKeepsAllowedEngine() {
         // A reboot that keeps the identity bumps boots: the session resyncs
         // on the signed notInTimeWindows Report. That is not a discovery,

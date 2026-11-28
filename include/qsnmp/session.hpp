@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stop_token>
 #include <utility>
@@ -595,6 +596,10 @@ public:
     // answers a message for the old one; agents differ in the counter), and
     // after a refusal. Rediscovery is bounded per request: if the engine
     // keeps changing, the request fails with Kind::Mismatch.
+    //
+    // The check is stored once and called in place, so state it keeps in
+    // itself (a mutable lambda's captures, a functor's members) persists
+    // from one discovery to the next — a pin can live inside the callable.
     // Concurrent first requests (getAll chunks, walkTable columns) each run
     // a discovery, so each is checked. A usmStatsNotInTimeWindows resync
     // (e.g. after a reboot that bumped snmpEngineBoots) is not a discovery:
@@ -607,9 +612,11 @@ public:
     // is the noAuthNoPriv probe. On Refuse the request fails with
     // QSnmpError::Kind::EngineIdRefused, the session forgets the engine,
     // and the next request discovers and checks again. The check must not
-    // throw or destroy the session; it may call setEngineIdCheck().
+    // throw or destroy the session. It may call setEngineIdCheck(): it stays
+    // alive until it returns, its answer stands for the discovery it was
+    // called for, and the replacement checks the next discovery.
     void setEngineIdCheck(EngineIdCheck check) {
-        m_engineIdCheck = std::move(check);
+        m_engineIdCheck = check ? std::make_shared<const EngineIdCheck>(std::move(check)) : nullptr;
     }
 
     // The authoritative engine ID learned by v3 discovery (and allowed by
@@ -958,11 +965,14 @@ private:
             const QByteArray & discoveredId = resp->usm.engineId;
 
             // The engine ID check (setEngineIdCheck). Nothing derived from
-            // discoveredId exists yet: no key is localized to it, and the
-            // probe above is the only message sent. A refusal leaves the
-            // session undiscovered, so the next request probes and checks
-            // again. The check is copied first so it may replace itself.
-            if (const EngineIdCheck check = m_engineIdCheck; check && check(discoveredId) != EngineIdDecision::Allow) {
+            // discoveredId exists yet: no key is localized to it, and nothing
+            // has been addressed to it but the probe above. A refusal leaves
+            // the session undiscovered, so the next request probes and checks
+            // again. The check is called in place, so state it keeps in
+            // itself persists; the local reference keeps it alive should it
+            // replace itself while running.
+            if (const std::shared_ptr<const EngineIdCheck> check = m_engineIdCheck;
+                check && (*check)(discoveredId) != EngineIdDecision::Allow) {
                 m_engine.reset();
                 co_return std::unexpected(QSnmpError::engineIdRefused(discoveredId));
             }
@@ -1172,7 +1182,7 @@ private:
     QSnmpTransport m_transport;
     QElapsedTimer m_uptime;
     V3EngineState m_engine;
-    EngineIdCheck m_engineIdCheck;
+    std::shared_ptr<const EngineIdCheck> m_engineIdCheck; // shared so a running check survives its replacement
 };
 
 // ------------------------------------------------------------------
