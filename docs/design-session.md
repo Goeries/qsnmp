@@ -302,22 +302,43 @@ ack (session ↔ listener), malformed/foreign skipping, and prompt
 mid-walk cancellation.
 
 The v3 engine ID tests run against the library's own `QSnmpAgent`, with a
-recording UDP relay in between where the wire matters: `engineInfo()`
-matching the agent's identity, boots and clock; an allowing check called
-once and cached; a refusing check failing with `EngineIdRefused` while the
-wire shows only the discovery probe (no authenticated datagram; the agent
-received one datagram and served nothing), then rediscovering and
-re-checking on the next request; concurrent getAll chunks all refused with
-no authenticated datagram; a trust-on-first-use pin refusing the new
-engine ID after an agent restart, on the same session and on a fresh one,
-with nothing authenticated ever addressed to the new engine; a
-persisted-identity reboot resyncing without a second check; v1/v2c
-sessions never calling the check. Reports from another engine are produced
-by the relay answering for the restarted agent the way pysnmp does: an
-unauthenticated `usmStatsUnknownUserNames` (and `usmStatsWrongDigests`)
-Report naming the new engine — a pin refuses it with nothing authenticated
-reaching the new engine, an allowing check rediscovers and the request
-succeeds; same-engine Reports keep their handling (security error;
-unauthenticated wrongDigests still filtered); and two engines answering in
-turn, at the request and at the time sync, end in `Mismatch` after the
-bounded rediscovery.
+recording UDP relay in between where the wire matters (it can also answer
+for the agent, or hold a datagram and release it later):
+
+- accessor: `engineInfo()` matches the agent's identity, boots and clock;
+- allowing check: called once, then cached;
+- refusing check: `EngineIdRefused`, the wire shows only the discovery
+  probe (no authenticated datagram; the agent received one datagram and
+  served nothing), the next request rediscovers and checks again, and an
+  allowing check then lets the same session through;
+- concurrency: independent first requests are each checked and refused;
+  a refused getAll sends no authenticated datagram (its first refusal
+  stops the other chunks, as getAll does for any error);
+- trust on first use: a pin refuses the new engine ID after an agent
+  restart, on the same session and on a fresh one, with nothing addressed
+  to the new engine; the same with the pin held inside a mutable lambda;
+- the check: one that replaces itself while running stays valid and hands
+  over to its replacement; installing, replacing or clearing it drops the
+  discovered engine, and a check installed after discovery is consulted
+  before anything authenticated is sent;
+- resync: a persisted-identity reboot resyncs without a second check;
+- Reports from another engine, produced by the relay answering for the
+  restarted agent the way pysnmp does (unauthenticated
+  `usmStatsUnknownUserNames`, and also `usmStatsWrongDigests` and
+  `usmStatsNotInTimeWindows`, naming the new engine): a pin refuses with
+  nothing addressed to the new engine; an allowing check rediscovers, the
+  request succeeds, and the Report's forged clock is not adopted; a forged
+  Report naming a bogus engine while the agent keeps its identity causes
+  one rediscovery whose probe answer, not the Report's engine ID, is what
+  the check sees;
+- same-engine Reports keep their handling (security error; an
+  unauthenticated wrongDigests is still filtered);
+- bounds: two engines answering in turn, at the request and at the time
+  sync, end in `Mismatch`; on a fresh session where both keep meeting
+  another engine, a request stops after three discoveries and checks;
+- hardening: a request whose time-sync reply arrives after the engine was
+  dropped starts over from discovery; a reply is decrypted with the
+  privacy key its request was sent under; an old engine's signed reply (a
+  notInTimeWindows Report or a Response) arriving after the session moved
+  to a new engine leaves the new engine's clock alone;
+- v1/v2c sessions never call the check.
